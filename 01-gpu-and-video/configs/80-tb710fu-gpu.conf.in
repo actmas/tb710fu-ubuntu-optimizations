@@ -1,0 +1,16 @@
+# TB710FU (Adreno 750) Mesa 26.3.3+ optimized driver stack
+# Overrides /etc/environment.d/80-tb710fu-gpu.conf and enables full UBWC/LRZ/Tile/Blit/Scissor
+# backed by Mesa 26.3.3 + upstream A750 fixes (fbfetch+msrtt #16656, GMEM blit->fbfetch sync,
+# VSC prim stream overflow, A7XX TPL1_A2D_WINDOW_OFFSET, A7XX autotune fences, UBWC compute tile align).
+LD_LIBRARY_PATH=__MESA_PREFIX__/lib
+LIBGL_DRIVERS_PATH=__MESA_PREFIX__/lib/dri
+GBM_BACKENDS_PATH=__MESA_PREFIX__/lib/gbm
+__EGL_VENDOR_LIBRARY_FILENAMES=__MESA_PREFIX__/share/glvnd/egl_vendor.d/50_mesa.json
+VK_DRIVER_FILES=__MESA_PREFIX__/share/vulkan/icd.d/freedreno_icd.aarch64.json
+# Note: systemd environment.d shadows /etc/environment.d/80-tb710fu-gpu.conf by filename,
+# so omitting FD_MESA_DEBUG / TU_DEBUG cleanly clears them without invalid-syntax warnings.
+GSK_RENDERER=vulkan
+ELECTRON_OZONE_PLATFORM_HINT=auto
+GST_VA_ALL_DRIVERS=1
+LIBVA_DRIVER_NAME=qcom
+IRIS_VAAPI_ASYNC_EXPORT=1

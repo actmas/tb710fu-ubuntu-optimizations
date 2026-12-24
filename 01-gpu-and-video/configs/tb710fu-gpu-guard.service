@@ -1,0 +1,12 @@
+[Unit]
+Description=TB710FU GPU Hardening Guard (Mesa 26.3.3+ integrity check & config self-heal)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/tb710fu-gpu-guard
+
+[Install]
+WantedBy=graphical-session.target

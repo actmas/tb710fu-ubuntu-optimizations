@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone="yes"?>
+<driconf>
+    <!-- TB710FU (Adreno 750 / freedreno):
+         Fixes Mesa #16387 where freedreno's explicit-sync heuristic disables implicit sync
+         and causes partial-damage flickering / stale white frames in Wayland compositors and browsers. -->
+    <device driver="msm">
+        <application name="GNOME Shell" executable="gnome-shell">
+            <option name="disable_explicit_sync_heuristic" value="true"/>
+        </application>
+        <application name="Google Chrome" executable="chrome">
+            <option name="force_gl_vendor" value="angleisbroken"/>
+            <option name="disable_explicit_sync_heuristic" value="true"/>
+        </application>
+    </device>
+</driconf>

@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU Unified Power Management Daemon V2
+After=systemd-logind.service upower.service
+Wants=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/tb-powerd.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

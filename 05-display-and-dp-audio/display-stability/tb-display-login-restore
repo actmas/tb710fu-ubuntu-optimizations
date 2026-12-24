@@ -1,0 +1,105 @@
+#!/bin/sh
+# Recover the DSI panel once per graphical session (including re-login after logout).
+set -eu
+
+dsi_dir=
+for status_path in /sys/class/drm/card*-DSI-*/status; do
+    test -r "$status_path" || continue
+    if test "$(cat "$status_path" 2>/dev/null || true)" = connected; then
+        dsi_dir=${status_path%/status}
+        break
+    fi
+done
+test -n "$dsi_dir" || exit 0
+
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+marker="$runtime_dir/.tb710fu-display-session-id"
+boot_marker="/tmp/.tb710fu-display-boot-id"
+
+# On re-login within the same boot (cold-boot reset already done), skip
+# PowerSaveMode 3 -> 0 while an external display is connected to avoid
+# flicker / MDP FIFO underflow. On cold boot (first login), ALWAYS run once
+# to clear initial KMS drmModeAtomicCommit EINVAL.
+if test "$(cat "$boot_marker" 2>/dev/null || true)" = "$boot_id"; then
+    for ext_status in /sys/class/drm/card*-DP-*/status /sys/class/drm/card*-HDMI-*/status; do
+        test -r "$ext_status" || continue
+        if test "$(cat "$ext_status" 2>/dev/null || true)" = connected; then
+            exit 0
+        fi
+    done
+fi
+
+destination=org.gnome.Mutter.DisplayConfig
+object=/org/gnome/Mutter/DisplayConfig
+interface=org.gnome.Mutter.DisplayConfig
+get_mode() {
+    gdbus call --session --timeout 5 --dest "$destination" --object-path "$object" \
+        --method org.freedesktop.DBus.Properties.Get "$interface" PowerSaveMode
+}
+set_mode() {
+    gdbus call --session --timeout 5 --dest "$destination" --object-path "$object" \
+        --method org.freedesktop.DBus.Properties.Set "$interface" PowerSaveMode "<int32 $1>"
+}
+wait_dpms() {
+    expected=$1
+    tries=$2
+    test -r "$dsi_dir/dpms" || return 1
+    while test "$tries" -gt 0; do
+        if test "$(cat "$dsi_dir/dpms" 2>/dev/null || true)" = "$expected"; then
+            return 0
+        fi
+        tries=$((tries - 1))
+        sleep 0.05
+    done
+    return 1
+}
+
+# graphical-session.target may start before Mutter and the active session are
+# ready. Wait for an unlocked local Wayland user session and an active display bus.
+ready=0
+session=
+for _ in $(seq 1 150); do
+    session=$(loginctl show-user "$(id -u)" -p Display --value 2>/dev/null || true)
+    active=no
+    if test -n "$session"; then
+        active=$(loginctl show-session "$session" -p Active --value 2>/dev/null || true)
+    fi
+    if test "$active" = yes \
+        && test "$(loginctl show-session "$session" -p Class --value 2>/dev/null || true)" = user \
+        && test "$(loginctl show-session "$session" -p Type --value 2>/dev/null || true)" = wayland \
+        && test "$(loginctl show-session "$session" -p LockedHint --value 2>/dev/null || true)" = no \
+        && get_mode 2>/dev/null | grep -q '(<0>,)' \
+        && ! gdbus call --session --timeout 2 --dest org.gnome.ScreenSaver \
+            --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive \
+            2>/dev/null | grep -q '(true,'; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+test "$ready" -eq 1 || exit 1
+
+session_key="${boot_id}:${session}"
+test "$(cat "$marker" 2>/dev/null || true)" = "$session_key" && exit 0
+sleep 0.05
+test "$(cat "$marker" 2>/dev/null || true)" = "$session_key" && exit 0
+
+# A manual PowerSaveMode 3 -> 0 cycle resets the dual-DSI panel timing/latch
+# after login or DRM master handoff. Restore mode 0 on any interrupted run.
+trap 'set_mode 0 >/dev/null 2>&1 || true' EXIT
+set_mode 3 >/dev/null
+wait_dpms Off 30 || true
+sleep 0.5
+set_mode 0 >/dev/null
+wait_dpms On 30 || true
+get_mode | grep -q '(<0>,)'
+if test -x "$HOME/.local/bin/tb-backlight-power-user.py"; then
+    "$HOME/.local/bin/tb-backlight-power-user.py" on >/dev/null 2>&1 || true
+fi
+if test -d "$runtime_dir"; then
+    printf '%s\n' "$session_key" > "$marker"
+fi
+printf '%s\n' "$boot_id" > "$boot_marker" 2>/dev/null || true
+trap - EXIT
+echo "TB710FU DSI recovery completed for boot $boot_id (session $session)"

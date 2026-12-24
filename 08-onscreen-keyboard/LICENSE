@@ -1,0 +1,15 @@
+GNU GENERAL PUBLIC LICENSE Version 3 (GPL-3.0-or-later)
+
+The GNOME Shell extension in `extension/` is a derivative work of GJS OSK
+(https://github.com/Vishram1123/gjs-osk), which is distributed under the
+GNU General Public License v3.0 or later.
+
+TB710FU additions in this derivative include:
+  - `extension/avoidance.js`: automatic window avoidance when the OSK opens
+  - `extension/keyboardPolicy.js`: external physical keyboard & Lenovo Pogo
+    fold-state detection to suppress unwanted OSK auto-popup
+  - `tests/test_avoidance.mjs` & `tests/test_keyboard_policy.mjs`: GJS unit tests
+
+See https://www.gnu.org/licenses/gpl-3.0.txt for the full GPL-3.0 license text.
+Some bundled SVG icons under `extension/ui/icons/` carry their own SPDX
+headers (e.g., CC-BY-SA-4.0), which are preserved verbatim.

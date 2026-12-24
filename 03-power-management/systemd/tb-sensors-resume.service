@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore iio-sensor-proxy after system sleep (TB710FU Power V2.4)
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/bin/sh -c 'if /usr/bin/systemctl is-enabled --quiet iio-sensor-proxy.service; then /usr/bin/systemctl --no-block --job-mode=fail start iio-sensor-proxy.service; fi'
+
+[Install]
+WantedBy=sleep.target

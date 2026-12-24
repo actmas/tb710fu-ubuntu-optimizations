@@ -1,0 +1,32 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "lenovo,tb710fu";
+
+	fragment@0 {
+		target-path = "/soc@0/display-subsystem@ae00000/displayport-controller@af54000";
+		__overlay__ {
+			status = "okay";
+			phandle = <0x1f0>;
+		};
+	};
+
+	fragment@1 {
+		target-path = "/sound";
+		__overlay__ {
+			dp0-dai-link {
+				link-name = "DisplayPort0 Playback";
+				cpu {
+					sound-dai = <0x156 104>;
+				};
+				platform {
+					sound-dai = <0x15b>;
+				};
+				codec {
+					sound-dai = <0x1f0>;
+				};
+			};
+		};
+	};
+};

@@ -1,0 +1,19 @@
+/* Force-hide YouTube's top masthead/search bar whenever any element on the page is fullscreen. */
+html:has(:fullscreen) #masthead-container,
+html:has(:-webkit-full-screen) #masthead-container,
+ytd-app[fullscreen] #masthead-container,
+ytd-app[masthead-hidden] #masthead-container,
+html:has(:fullscreen) ytd-masthead,
+ytd-app[fullscreen] ytd-masthead {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+
+/* Remove any top offset reserved for the masthead during fullscreen. */
+html:has(:fullscreen) #page-manager.ytd-app,
+html:has(:-webkit-full-screen) #page-manager.ytd-app,
+ytd-app[fullscreen] #page-manager.ytd-app {
+    margin-top: 0 !important;
+}

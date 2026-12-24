@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# TB710FU Google Chrome CLI wrapper: keeps CLI launches consistent with desktop launcher
+# (Mesa 26.3.3+ Freedreno FD750 full UBWC/LRZ + --ui-disable-partial-swap + VA-API ZeroCopyGL)
+set -euo pipefail
+
+REAL_BIN="/usr/bin/google-chrome-stable"
+MESA_RUN="$HOME/.local/bin/tb710fu-mesa-run"
+
+for arg in "$@"; do
+  case "$arg" in
+    --version|-v|--help|-h|--product-version)
+      exec "$REAL_BIN" "$@"
+      ;;
+  esac
+done
+
+has_arg() {
+  local prefix="$1"
+  shift
+  for a in "$@"; do
+    case "$a" in
+      "$prefix"|"$prefix"=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+EXTRA_FLAGS=()
+has_arg "--ozone-platform" "$@" || EXTRA_FLAGS+=(--ozone-platform=wayland)
+has_arg "--ui-disable-partial-swap" "$@" || EXTRA_FLAGS+=(--ui-disable-partial-swap)
+has_arg "--touch-events" "$@" || EXTRA_FLAGS+=(--touch-events=enabled)
+has_arg "--enable-wayland-ime" "$@" || EXTRA_FLAGS+=(--enable-wayland-ime)
+has_arg "--wayland-text-input-version" "$@" || EXTRA_FLAGS+=(--wayland-text-input-version=3)
+has_arg "--disable-quic" "$@" || EXTRA_FLAGS+=(--disable-quic)
+has_arg "--ignore-gpu-blocklist" "$@" || EXTRA_FLAGS+=(--ignore-gpu-blocklist)
+has_arg "--enable-features" "$@" || EXTRA_FLAGS+=(--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks)
+
+if [[ -x "$MESA_RUN" ]]; then
+  exec "$MESA_RUN" --chrome "$REAL_BIN" "${EXTRA_FLAGS[@]}" "$@"
+else
+  exec "$REAL_BIN" "${EXTRA_FLAGS[@]}" "$@"
+fi

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube Fullscreen Masthead Fix",
+  "version": "1.0.0",
+  "description": "Hides YouTube's top search header bar (#masthead-container) while a video is in fullscreen.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "css": ["fullscreen.css"],
+      "run_at": "document_start"
+    }
+  ]
+}

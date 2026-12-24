@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# TB710FU (Adreno 750) Mesa 26.3.3+ user-space driver launcher
+# Safe fallback: if custom Mesa prefix is absent, executes target directly with system Mesa.
+set -euo pipefail
+
+MESA_PREFIX="${TB710FU_MESA_PREFIX:-$HOME/.local/opt/mesa-26.3.3-tb710fu}"
+MODE="default"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --chrome)
+      MODE="chrome"
+      shift
+      ;;
+    --zink)
+      MODE="zink"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ -f "$MESA_PREFIX/lib/libgallium-26.3.3.so" ]] || compgen -G "$MESA_PREFIX/lib/libgallium-*.so" >/dev/null 2>&1; then
+  case ":${LD_LIBRARY_PATH:-}:" in
+    *":$MESA_PREFIX/lib:"*) ;;
+    *) export LD_LIBRARY_PATH="$MESA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  esac
+  export LIBGL_DRIVERS_PATH="$MESA_PREFIX/lib/dri"
+  export GBM_BACKENDS_PATH="$MESA_PREFIX/lib/gbm"
+  export __EGL_VENDOR_LIBRARY_FILENAMES="$MESA_PREFIX/share/glvnd/egl_vendor.d/50_mesa.json"
+  export VK_DRIVER_FILES="$MESA_PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+  if [[ "${TB710FU_KEEP_DEBUG:-0}" != "1" ]]; then
+    unset FD_MESA_DEBUG
+    unset TU_DEBUG
+  fi
+fi
+
+case "$MODE" in
+  chrome)
+    unset MESA_LOADER_DRIVER_OVERRIDE
+    export LIBVA_DRIVER_NAME=qcom
+    export IRIS_VAAPI_ASYNC_EXPORT=1
+    ;;
+  zink)
+    export MESA_LOADER_DRIVER_OVERRIDE=zink
+    ;;
+esac
+
+exec "$@"

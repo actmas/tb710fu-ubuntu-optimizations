@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-usb-net@local",
+  "name": "USB Network Mode Switcher",
+  "description": "Quick Settings toggle to switch USB between sharing network (NAT), accessing external USB network (Host), or Off",
+  "shell-version": ["50"],
+  "version": 2
+}

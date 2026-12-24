@@ -1,0 +1,1271 @@
+diff --git a/meson.build b/meson.build
+index 6135a6b..456658a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -80,13 +80,19 @@ test('MSM allocation cache modes', msm_allocation_test)
+ capture_pool_test = executable('capture-pool-test', 'tests/decoder/capture-pool.cpp',
+   dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'], build_by_default: false)
+ test('Decoder CAPTURE memory budget', capture_pool_test)
+-completion_test = executable('completion-test', 'tests/decoder/completion.cpp',
+-  dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'], build_by_default: false)
++completion_test = executable('completion-test',
++  'tests/decoder/completion.cpp', 'src/decoder.cpp', 'src/cpu-copy.cpp',
++  'src/surface-copy.cpp', 'src/msm.c',
++  dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'],
++  link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll'], build_by_default: false)
+ test('Decoder completion wakeup', completion_test)
+ vp9_bitstream_test = executable('vp9-bitstream-test',
+   'tests/decoder/vp9-bitstream.cpp', 'src/vp9.cpp',
+   dependencies: [va, drm, threads], cpp_args: ['-UNDEBUG'], build_by_default: false)
+ test('VP9 invisible-frame superframes', vp9_bitstream_test)
++copy_policy_test = executable('copy-policy-test', 'tests/decoder/copy-policy.cpp',
++  dependencies: va, cpp_args: ['-UNDEBUG'], build_by_default: false)
++test('Adaptive persistent surface copy policy', copy_policy_test)
+ driver_install_dir = get_option('libdir') / 'dri'
+ 
+ shared_library(
+diff --git a/src/backend.cpp b/src/backend.cpp
+index 7dc7ee2..f9a44f6 100644
+--- a/src/backend.cpp
++++ b/src/backend.cpp
+@@ -936,10 +936,19 @@ API(
+             c->h264 = std::move(next_state);
+         }
+         // Chromium's cached NativePixmap output does not call vaSyncSurface
+-        // after submission. Complete decode and copy before publishing success;
+-        // in particular, no completion fence exists for the CPU override.
+-        if (target->persistent_export)
+-            synchronize(d, target);
++        // after submission. Complete decode and copy before publishing success
++        // unless async pipelined export is explicitly enabled. For AV1 visible
++        // frames (show_frame=1) in async mode, bound the queue with drain_to(1)
++        // so previous frames are always complete (no stale-frame twitching)
++        // while keeping 1 frame overlapped in Iris for >60fps 4K throughput.
++        if (target->persistent_export) {
++            if (!c->decoder->async_export() || target->token <= 2) {
++                synchronize(d, target);
++            } else if (is_av1(c->profile) &&
++                       c->av1_picture.params.pic_info_fields.bits.show_frame) {
++                c->decoder->drain_to(1);
++            }
++        }
+     } catch (const Error &e) {
+         target->status = e.status;
+         throw;
+diff --git a/src/cpu-copy.cpp b/src/cpu-copy.cpp
+index fe078d5..10d5039 100644
+--- a/src/cpu-copy.cpp
++++ b/src/cpu-copy.cpp
+@@ -5,10 +5,10 @@ namespace irisva {
+ struct SurfaceCopier::Impl {
+     Impl() {
+         const char *mode = std::getenv("IRIS_VAAPI_COPY");
+-        check(!mode || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
+-              "IRIS_VAAPI_COPY must be gpu or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
++        check(!mode || !strcmp(mode, "auto") || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
++              "IRIS_VAAPI_COPY must be auto, gpu, or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
+         check(!mode || strcmp(mode, "gpu"),
+-              "GPU copy support was disabled at build time; use IRIS_VAAPI_COPY=cpu",
++              "GPU copy support was disabled at build time; use auto or cpu",
+               VA_STATUS_ERROR_UNIMPLEMENTED);
+         trace("surface copy selected mode=%s", "cpu");
+     }
+@@ -17,7 +17,10 @@ struct SurfaceCopier::Impl {
+ SurfaceCopier::SurfaceCopier(int render_fd) : render_fd_(render_fd) {}
+ SurfaceCopier::~SurfaceCopier() = default;
+ void SurfaceCopier::copy(const std::shared_ptr<Memory> &dst, const std::shared_ptr<Memory> &src,
+-                         unsigned w, unsigned h) {
++                         unsigned w, unsigned h, uint64_t) {
++    const char *mode = std::getenv("IRIS_VAAPI_COPY");
++    check(!mode || !strcmp(mode, "auto") || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
++          "IRIS_VAAPI_COPY must be auto, gpu, or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
+     if (!impl_)
+         impl_ = std::make_unique<Impl>();
+     copy_surface(*dst, *src, w, h);
+diff --git a/src/decoder.cpp b/src/decoder.cpp
+index f534e36..46ff1cf 100644
+--- a/src/decoder.cpp
++++ b/src/decoder.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "internal.hpp"
+ #include <linux/videodev2.h>
++#include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <fcntl.h>
+@@ -8,6 +9,7 @@
+ #include <poll.h>
+ #include <glob.h>
+ #include <cerrno>
++#include <optional>
+ 
+ #ifndef V4L2_PIX_FMT_AV1
+ #define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1')
+@@ -43,6 +45,35 @@ bool expired(std::chrono::steady_clock::time_point start) {
+     return std::chrono::steady_clock::now() - start > std::chrono::seconds(5);
+ }
+ } // namespace
++
++// One event per pending picture with active sync waiters. Once signalled, it
++// stays readable until the last waiter returns, including waiters that have
++// not entered poll yet. The decoder mutex protects the terminal status.
++class PictureCompletion {
++    int fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++
++  public:
++    std::optional<VAStatus> status;
++
++    PictureCompletion() { check(fd_ >= 0, "create decode completion event"); }
++    PictureCompletion(const PictureCompletion &) = delete;
++    PictureCompletion &operator=(const PictureCompletion &) = delete;
++    ~PictureCompletion() { ::close(fd_); }
++
++    int fd() const { return fd_; }
++
++    void complete(VAStatus result) noexcept {
++        status = result;
++        const uint64_t one = 1;
++        ssize_t written;
++        do {
++            written = ::write(fd_, &one, sizeof(one));
++        } while (written < 0 && errno == EINTR);
++        if (written < 0 && errno != EAGAIN)
++            trace("decode completion event write failed: %s", strerror(errno));
++    }
++};
++
+ Memory::~Memory() {
+     // Release device imports while their backing storage is still alive.
+     vpp_registration.reset();
+@@ -139,20 +170,81 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
+         output_on_ = true;
+         if (const char *path = std::getenv("IRIS_VAAPI_DUMP"))
+             dump_ = fopen(path, "wb");
+-        trace("Iris session %s %ux%u output-buffers=%zu", device.c_str(), width, height,
+-              output_.size());
++        if (const char *ae = std::getenv("IRIS_VAAPI_ASYNC_EXPORT"))
++            async_export_ = ae[0] && ae[0] != '0';
++        if (async_export_) {
++            wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++            check(wake_fd_ >= 0, "create decoder pump eventfd");
++            start_pump_thread();
++        }
++        trace("Iris session %s %ux%u output-buffers=%zu async-export=%d", device.c_str(), width,
++              height, output_.size(), int(async_export_));
+     } catch (...) {
++        stop_pump_thread();
+         close(fd_);
+         fd_ = -1;
+         throw;
+     }
+ }
++void Decoder::start_pump_thread() {
++    pump_thread_ = std::thread([this] {
++        std::unique_lock<std::mutex> lock(mutex_);
++        for (;;) {
++            pump_cv_.wait(lock, [&] {
++                return pump_stop_ || (capture_on_ && !pending_.empty() &&
++                                      failure_ == VA_STATUS_SUCCESS && !last_);
++            });
++            if (pump_stop_)
++                return;
++            int fd = fd_;
++            int wake = wake_fd_;
++            lock.unlock();
++            pollfd p[2]{{fd, POLLIN | POLLPRI, 0}, {wake, POLLIN, 0}};
++            int ret;
++            do {
++                ret = poll(p, 2, 10);
++            } while (ret < 0 && errno == EINTR);
++            lock.lock();
++            if (pump_stop_)
++                return;
++            if (failure_ == VA_STATUS_SUCCESS && capture_on_ && !pending_.empty()) {
++                try {
++                    pump(0);
++                } catch (const Error &e) {
++                    fail(e.status);
++                } catch (...) {
++                    fail(VA_STATUS_ERROR_OPERATION_FAILED);
++                }
++            }
++        }
++    });
++}
++void Decoder::stop_pump_thread() {
++    if (pump_thread_.joinable()) {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            pump_stop_ = true;
++        }
++        if (wake_fd_ >= 0) {
++            uint64_t one = 1;
++            (void)write(wake_fd_, &one, sizeof(one));
++        }
++        pump_cv_.notify_all();
++        pump_thread_.join();
++    }
++    if (wake_fd_ >= 0) {
++        close(wake_fd_);
++        wake_fd_ = -1;
++    }
++}
+ Decoder::~Decoder() {
++    stop_pump_thread();
+     if (dump_)
+         fclose(dump_);
+     fail(VA_STATUS_ERROR_DECODING_ERROR);
+ }
+ void Decoder::fail(VAStatus status) {
++    end_starvation("session-closed");
+     failure_ = status;
+     if (fd_ >= 0) {
+         unsigned type = OUTPUT;
+@@ -165,11 +257,8 @@ void Decoder::fail(VAStatus status) {
+         fd_ = -1;
+     }
+     output_on_ = capture_on_ = source_change_ = false;
+-    for (auto &[token, surface] : pending_) {
+-        surface->status = status;
+-        surface->pending = false;
+-    }
+-    pending_.clear();
++    while (!pending_.empty())
++        complete_picture(pending_.begin(), status);
+     capture_.clear();
+     output_.clear();
+ }
+@@ -225,8 +314,7 @@ void Decoder::configure_capture() {
+     trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
+           preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+     if (count < preferred_pool_size_)
+-        trace("CAPTURE pool capped by memory budget preferred=%u target=%u; client surface pools "
+-              "larger than this will periodically starve the decoder",
++        trace("CAPTURE pool capped by memory budget preferred=%u target=%u",
+               preferred_pool_size_, count);
+     allocate(CAPTURE, count, capture_);
+     check(capture_.size() >= count,
+@@ -244,57 +332,66 @@ void Decoder::configure_capture() {
+     checked(fd_, VIDIOC_STREAMON, &type, "STREAMON CAPTURE");
+     capture_on_ = true;
+     source_change_ = false;
++    if (debug())
++        std::fprintf(stderr, "iris-vaapi: CAPTURE starvation telemetry=v1 session=%d\n", fd_);
+     trace("CAPTURE %ux%u pitch=%u count=%zu", fmt.fmt.pix_mp.width, fmt.fmt.pix_mp.height,
+           fmt.fmt.pix_mp.plane_fmt[0].bytesperline, capture_.size());
+ }
+-unsigned Decoder::requeue() {
++void Decoder::requeue() {
+     if (last_)
+-        return 0;
+-    unsigned count = 0;
++        return;
+     for (auto &m : capture_) {
+         if (!m->queued && m.use_count() == 1) {
+             QueueBuffer q(CAPTURE, m->index);
+             q.plane.length = m->size;
+             checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF CAPTURE");
+             m->queued = true;
+-            ++count;
++            end_starvation("requeued");
+         }
+     }
+-    return count;
+ }
+-// A pump can free CAPTURE storage (a discarded buffer, or a client releasing a
+-// surface on another thread). Return it to the firmware before the next poll
+-// cycle: with a budget-limited 4K P010 pool, one extra poll timeout of
+-// backpressure is a visible frame hitch. Signal the persistent completion
+-// source whenever anything changed so a concurrent vaSyncSurface wakes now
+-// rather than after its poll timeout.
+-void Decoder::finish_pump(bool progress) {
+-    progress |= requeue() != 0;
+-    if (capture_on_ && !last_) {
++void Decoder::finish_pump() {
++    // Return CAPTURE storage freed during this pump before polling again.
++    requeue();
++    if (debug() && capture_on_ && !last_ && !pending_.empty() && !starvation_started_) {
+         unsigned queued = 0, retained = 0;
+         for (auto &m : capture_) {
+             queued += m->queued;
+             retained += m.use_count() > 1;
+         }
+-        if (!queued && !pending_.empty()) {
+-            if (!starvation_reported_) {
+-                trace("CAPTURE starvation: pending=%zu pool=%zu retained=%u queued=0",
+-                      pending_.size(), capture_.size(), retained);
+-                starvation_reported_ = true;
+-            }
+-        } else if (queued) {
+-            starvation_reported_ = false;
++        if (!queued) {
++            starvation_started_ = std::chrono::steady_clock::now();
++            std::fprintf(stderr,
++                         "iris-vaapi: CAPTURE starvation begin session=%d pending=%zu pool=%zu retained=%u\n",
++                         fd_, pending_.size(), capture_.size(), retained);
+         }
+     }
+-    if (progress)
+-        completion_.signal();
++}
++void Decoder::end_starvation(const char *reason) {
++    if (!starvation_started_)
++        return;
++    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - *starvation_started_);
++    starvation_started_.reset();
++    std::fprintf(stderr, "iris-vaapi: CAPTURE starvation end session=%d duration_us=%lld reason=%s\n",
++                 fd_, static_cast<long long>(duration.count()), reason);
++}
++void Decoder::complete_picture(PendingPictures::iterator picture, VAStatus status) {
++    auto &entry = picture->second;
++    entry.surface->status = status;
++    entry.surface->pending = false;
++    if (auto completion = entry.completion.lock())
++        completion->complete(status);
++    pending_.erase(picture);
++    if (pending_.empty())
++        end_starvation("no-pending");
+ }
+ void Decoder::recover_picture(uint64_t token) {
+     auto it = pending_.find(token);
+     if (it == pending_.end())
+         return; // The other queue may already have completed this picture.
+-    auto surface = it->second;
+-    surface->status = VA_STATUS_ERROR_DECODING_ERROR;
++    auto &surface = it->second.surface;
++    VAStatus status = VA_STATUS_SUCCESS;
+     try {
+         // CAPTURE storage can still be a firmware reference. Replace only the
+         // client-visible image, keeping previously exported/imported storage.
+@@ -304,22 +401,19 @@ void Decoder::recover_picture(uint64_t token) {
+         check(bool(memory), "persistent surface lost its storage");
+         fill_neutral_surface(*memory, surface->width, surface->height);
+         surface->memory = memory;
+-        surface->status = VA_STATUS_SUCCESS;
+         std::fprintf(stderr, "iris-vaapi: replaced damaged picture token=%llu with neutral gray\n",
+                      (unsigned long long)token);
+     } catch (const Error &e) {
+-        surface->status = e.status;
++        status = e.status;
+     } catch (const std::bad_alloc &) {
+-        surface->status = VA_STATUS_ERROR_ALLOCATION_FAILED;
++        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+     }
+-    surface->pending = false;
+-    pending_.erase(it);
+-    trace("completed damaged token=%llu status=%#x", (unsigned long long)token,
+-          unsigned(surface->status));
++    complete_picture(it, status);
++    trace("completed damaged token=%llu status=%#x", (unsigned long long)token, unsigned(status));
+ }
+ void Decoder::pump(int timeout_ms) {
+     check(failure_ == VA_STATUS_SUCCESS, "decoder session has failed", failure_);
+-    bool progress = requeue() != 0;
++    requeue();
+     if (timeout_ms) {
+         pollfd p{fd_, POLLIN | POLLPRI | POLLOUT, 0};
+         int ret;
+@@ -362,11 +456,10 @@ void Decoder::pump(int timeout_ms) {
+             uint64_t token =
+                 uint64_t(q.buffer.timestamp.tv_sec) * 1000000 + q.buffer.timestamp.tv_usec;
+             recover_picture(token);
+-            progress = true;
+         }
+     }
+     if (!capture_on_ || last_) {
+-        finish_pump(progress);
++        finish_pump();
+         return;
+     }
+     for (;;) {
+@@ -378,7 +471,6 @@ void Decoder::pump(int timeout_ms) {
+         check(q.buffer.index < capture_.size(), "invalid CAPTURE index");
+         auto &m = capture_[q.buffer.index];
+         m->queued = false;
+-        progress = true;
+         trace("CAPTURE index=%u used=%u offset=%u ts=%lld:%lld flags=%x", q.buffer.index,
+               q.plane.bytesused, q.plane.data_offset, (long long)q.buffer.timestamp.tv_sec,
+               (long long)q.buffer.timestamp.tv_usec, q.buffer.flags);
+@@ -395,36 +487,38 @@ void Decoder::pump(int timeout_ms) {
+                 // OUTPUT may have reported an error before CAPTURE returned.
+                 trace("discarding completed token=%llu", (unsigned long long)token);
+             } else {
+-                auto surface = it->second;
++                auto &surface = it->second.surface;
+                 m->data_offset = q.plane.data_offset;
+-                surface->status = VA_STATUS_SUCCESS;
+                 if (surface->persistent_export) {
+                     // Keep the fd/offset/pitch which the client already imported.
+                     // CAPTURE selection is owned by the stateful decoder, not VA.
+                     try {
+                         check(bool(surface->memory), "persistent export lost its storage");
+-                        copier_.copy(surface->memory, m, surface->width, surface->height);
++                        copier_.copy(surface->memory, m, surface->width, surface->height, token);
+                     } catch (const Error &e) {
+-                        surface->status = e.status;
+-                        surface->pending = false;
+-                        pending_.erase(it);
++                        complete_picture(it, e.status);
++                        throw;
++                    } catch (const std::bad_alloc &) {
++                        complete_picture(it, VA_STATUS_ERROR_ALLOCATION_FAILED);
+                         throw;
+                     }
+                 } else {
+                     surface->memory = m;
+                 }
+-                surface->pending = false;
++                complete_picture(it, VA_STATUS_SUCCESS);
+                 trace("decoded token=%llu capture=%u flags=%x", (unsigned long long)token,
+                       q.buffer.index, q.buffer.flags);
+-                pending_.erase(it);
+             }
+         }
+         if (q.buffer.flags & V4L2_BUF_FLAG_LAST) {
+             last_ = true;
++            end_starvation("last");
++            while (!pending_.empty())
++                complete_picture(pending_.begin(), VA_STATUS_ERROR_DECODING_ERROR);
+             break;
+         }
+     }
+-    finish_pump(progress);
++    finish_pump();
+     check(!source_change_, "in-context dynamic resolution change not yet implemented",
+           VA_STATUS_ERROR_UNIMPLEMENTED);
+ }
+@@ -440,6 +534,7 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
+     auto start = std::chrono::steady_clock::now();
+     std::shared_ptr<Memory> slot;
+     while (!slot) {
++        check(!last_, "cannot submit after CAPTURE LAST", VA_STATUS_ERROR_DECODING_ERROR);
+         for (auto &m : output_)
+             if (!m->queued) {
+                 slot = m;
+@@ -463,13 +558,18 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
+     q.plane.length = slot->size;
+     q.buffer.timestamp.tv_sec = token / 1000000;
+     q.buffer.timestamp.tv_usec = token % 1000000;
+-    checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF OUTPUT");
++    auto picture = pending_.emplace(token, PendingPicture{surface, {}}).first;
++    try {
++        checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF OUTPUT");
++    } catch (...) {
++        pending_.erase(picture);
++        throw;
++    }
+     ++next_token_;
+     slot->queued = true;
+     surface->pending = true;
+     surface->token = token;
+     surface->status = VA_STATUS_SUCCESS;
+-    pending_[token] = surface;
+     trace("submit token=%llu bytes=%zu", (unsigned long long)token, bytes.size());
+     if (!capture_on_) {
+         try {
+@@ -482,12 +582,33 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
+             throw;
+         }
+     }
++    if (async_export_)
++        pump_cv_.notify_one();
+ }
+ void Decoder::refresh() {
+     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+     if (lock.owns_lock() && failure_ == VA_STATUS_SUCCESS)
+         pump(0);
+ }
++void Decoder::drain_to(size_t max_pending) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    pump(0);
++    auto start = std::chrono::steady_clock::now();
++    while (pending_.size() > max_pending && failure_ == VA_STATUS_SUCCESS && !last_) {
++        if (expired(start))
++            throw Error(VA_STATUS_ERROR_TIMEDOUT, "decoder pipeline drain timeout");
++        int fd = fd_;
++        lock.unlock();
++        pollfd p{fd, POLLIN | POLLPRI, 0};
++        int ret;
++        do {
++            ret = poll(&p, 1, 10);
++        } while (ret < 0 && errno == EINTR);
++        lock.lock();
++        pump(0);
++    }
++    check(failure_ == VA_STATUS_SUCCESS, "decoder session has failed", failure_);
++}
+ void Decoder::finish() {
+     std::lock_guard<std::mutex> lock(mutex_);
+     if (failure_ != VA_STATUS_SUCCESS)
+@@ -501,8 +622,18 @@ void Decoder::finish() {
+ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
+     std::unique_lock<std::mutex> lock(mutex_);
+     pump(0);
++    const uint64_t token = surface->token;
++    std::shared_ptr<PictureCompletion> completion;
++    if (surface->pending) {
++        auto &entry = pending_.at(token);
++        completion = entry.completion.lock();
++        if (!completion) {
++            completion = std::make_shared<PictureCompletion>();
++            entry.completion = completion;
++        }
++    }
+     auto start = std::chrono::steady_clock::now();
+-    while (surface->pending) {
++    while (completion && !completion->status) {
+         if (expired(start)) {
+             unsigned queued = 0, retained = 0;
+             for (auto &m : capture_) {
+@@ -510,32 +641,26 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
+                 retained += m.use_count() > 1;
+             }
+             trace("sync timeout token=%llu pending=%zu capture=%zu queued=%u retained=%u",
+-                  (unsigned long long)surface->token, pending_.size(), capture_.size(), queued,
+-                  retained);
++                  (unsigned long long)token, pending_.size(), capture_.size(), queued, retained);
+             throw Error(VA_STATUS_ERROR_TIMEDOUT, "surface sync timeout");
+         }
+         // Decode-order output makes each submitted picture independently
+         // synchronizable. Never issue STOP based on an idle-time heuristic:
+         // vaSyncSurface is not an end-of-stream notification.
+-        // completion_ is level triggered, so a wakeup signalled by another
+-        // thread's pump() before this poll is still visible. Never drain it
+-        // before sleeping: that would reintroduce the lost wakeup.
++        pollfd p[2]{{fd_, POLLIN | POLLPRI, 0}, {completion->fd(), POLLIN, 0}};
+         lock.unlock();
+-        pollfd p[2]{{fd_, POLLIN | POLLPRI, 0}, {completion_.fd(), POLLIN, 0}};
+         int ret;
+         do {
+             ret = poll(p, 2, 10);
+         } while (ret < 0 && errno == EINTR);
+         lock.lock();
++        if (completion->status)
++            break;
+         check(ret >= 0 && !(p[0].revents & POLLNVAL) && !(p[1].revents & POLLNVAL),
+               "poll Iris failed");
+-        if (p[1].revents & POLLIN)
+-            completion_.drain();
+         pump(0);
+-        check(!last_ || !surface->pending, "surface missing at LAST",
+-              VA_STATUS_ERROR_DECODING_ERROR);
+     }
+-    if (surface->status != VA_STATUS_SUCCESS)
+-        throw Error(surface->status, "surface decode failed");
++    const VAStatus status = completion ? *completion->status : surface->status.load();
++    check(status == VA_STATUS_SUCCESS, "surface decode failed", status);
+ }
+ } // namespace irisva
+diff --git a/src/gpu-copy.cpp b/src/gpu-copy.cpp
+index 205b869..572ce65 100644
+--- a/src/gpu-copy.cpp
++++ b/src/gpu-copy.cpp
+@@ -178,7 +178,7 @@ class GpuCopy {
+         cleanup();
+     }
+     void copy(const std::shared_ptr<Memory> &dst, const std::shared_ptr<Memory> &src, unsigned w,
+-              unsigned h) {
++              unsigned h, uint64_t token) {
+         check(dst != src && dst->fourcc == src->fourcc &&
+                   (src->fourcc == VA_FOURCC_NV12 || src->fourcc == VA_FOURCC_P010),
+               "GPU copy format mismatch", VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
+@@ -188,14 +188,28 @@ class GpuCopy {
+             else
+                 ++it;
+         }
++        auto stage = std::chrono::steady_clock::now();
+         wait_surface_access(*src, POLLIN);
++        auto source_wait = std::chrono::steady_clock::now();
+         wait_surface_access(*dst, POLLOUT);
++        auto target_wait = std::chrono::steady_clock::now();
+         auto &s = view(src, w, h), &d = view(dst, w, h);
++        auto imported = std::chrono::steady_clock::now();
+         for (unsigned p = 0; p < 2; ++p)
+             glCopyImageSubData(s.textures[p], GL_TEXTURE_2D, 0, 0, 0, 0, d.textures[p],
+                                GL_TEXTURE_2D, 0, 0, 0, 0, s.columns[p], s.rows[p], 1);
+         // The persistent export consumer may render without another VA sync call.
++        auto submitted = std::chrono::steady_clock::now();
+         glFinish();
++        auto finished = std::chrono::steady_clock::now();
++        trace("copy stages token=%llu src-wait-us=%lld dst-wait-us=%lld import-us=%lld submit-us=%lld finish-us=%lld total-us=%lld",
++              (unsigned long long)token,
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(source_wait-stage).count(),
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(target_wait-source_wait).count(),
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(imported-target_wait).count(),
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(submitted-imported).count(),
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(finished-submitted).count(),
++              (long long)std::chrono::duration_cast<std::chrono::microseconds>(finished-stage).count());
+         check(glGetError() == GL_NO_ERROR, "GPU copy failed; try IRIS_VAAPI_COPY=cpu");
+     }
+ };
+@@ -210,10 +224,10 @@ struct SurfaceCopier::Impl {
+     std::thread worker;
+     explicit Impl(int render_fd) {
+         const char *mode = std::getenv("IRIS_VAAPI_COPY");
+-        check(!mode || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
+-              "IRIS_VAAPI_COPY must be gpu or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
++        check(!mode || !strcmp(mode, "auto") || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
++              "IRIS_VAAPI_COPY must be auto, gpu, or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
+         cpu = mode && !strcmp(mode, "cpu");
+-        trace("surface copy selected mode=%s", cpu ? "cpu" : "gpu");
++        trace("surface copy selected mode=%s", cpu ? "cpu" : "gpu (4K auto uses cpu)");
+         if (!cpu)
+             worker = std::thread([this, render_fd] {
+                 // All EGL calls, including teardown, stay on this thread. VA entry
+@@ -252,13 +266,21 @@ struct SurfaceCopier::Impl {
+ SurfaceCopier::SurfaceCopier(int render_fd) : render_fd_(render_fd) {}
+ SurfaceCopier::~SurfaceCopier() = default;
+ void SurfaceCopier::copy(const std::shared_ptr<Memory> &dst, const std::shared_ptr<Memory> &src,
+-                         unsigned w, unsigned h) {
++                         unsigned w, unsigned h, uint64_t token) {
+     try {
++        const char *mode = std::getenv("IRIS_VAAPI_COPY");
++        check(!mode || !strcmp(mode, "auto") || !strcmp(mode, "gpu") || !strcmp(mode, "cpu"),
++              "IRIS_VAAPI_COPY must be auto, gpu, or cpu", VA_STATUS_ERROR_INVALID_PARAMETER);
++        if (cpu_copy_for_resolution(w, h, mode)) {
++            trace("surface copy mode=cpu %ux%u reason=%s", w, h,
++                  mode && !strcmp(mode, "cpu") ? "requested" : "4K-auto");
++            copy_surface(*dst, *src, w, h);
++            return;
++        }
+         if (!impl_)
+             impl_ = std::make_unique<Impl>(render_fd_);
+-        if (impl_->cpu || !gpu_copy_aligned(*src) || !gpu_copy_aligned(*dst)) {
+-            if (!impl_->cpu)
+-                trace("surface copy mode=cpu %ux%u: layout not 64-byte aligned for GPU copy", w, h);
++        if (!gpu_copy_aligned(*src) || !gpu_copy_aligned(*dst)) {
++            trace("surface copy mode=cpu %ux%u: layout not 64-byte aligned for GPU copy", w, h);
+             copy_surface(*dst, *src, w, h);
+             return;
+         }
+@@ -267,7 +289,7 @@ void SurfaceCopier::copy(const std::shared_ptr<Memory> &dst, const std::shared_p
+             [&](GpuCopy *gpu, std::exception_ptr error) {
+                 if (error)
+                     std::rethrow_exception(error);
+-                gpu->copy(dst, src, w, h);
++                gpu->copy(dst, src, w, h, token);
+             });
+         auto done = task.get_future();
+         {
+@@ -276,7 +298,8 @@ void SurfaceCopier::copy(const std::shared_ptr<Memory> &dst, const std::shared_p
+         }
+         impl_->wake.notify_one();
+         done.get();
+-        trace("surface copy mode=gpu %ux%u fourcc=%#x capture=%u time-us=%lld", w, h, src->fourcc,
++        trace("surface copy mode=gpu token=%llu %ux%u fourcc=%#x capture=%u time-us=%lld",
++              (unsigned long long)token, w, h, src->fourcc,
+               src->index,
+               (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - start)
+diff --git a/src/internal.hpp b/src/internal.hpp
+index 2d88499..49960c7 100644
+--- a/src/internal.hpp
++++ b/src/internal.hpp
+@@ -12,21 +12,21 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <vector>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+-#include <cerrno>
+ #include <atomic>
+ #include <type_traits>
+-#include <sys/eventfd.h>
+-#include <unistd.h>
+ 
+ extern "C" int irisva_msm_allocate(int drm_fd, uint64_t size, int *coherent);
+ extern "C" int irisva_msm_allocate_coherent(int drm_fd, uint64_t size);
+@@ -35,6 +35,13 @@ namespace irisva {
+ inline bool is_rgb(unsigned fourcc) {
+     return fourcc == VA_FOURCC_BGRA || fourcc == VA_FOURCC_RGBA;
+ }
++inline bool cpu_copy_for_resolution(unsigned width, unsigned height, const char *mode) {
++    if (mode && !strcmp(mode, "cpu"))
++        return true;
++    if (mode && !strcmp(mode, "gpu"))
++        return false;
++    return uint64_t(width) * height >= uint64_t(3840) * 2160;
++}
+ struct Error : std::runtime_error {
+     VAStatus status;
+     Error(VAStatus s, const std::string &m) : std::runtime_error(m), status(s) {}
+@@ -88,7 +95,7 @@ class SurfaceCopier {
+     explicit SurfaceCopier(int render_fd);
+     ~SurfaceCopier();
+     void copy(const std::shared_ptr<Memory> &destination, const std::shared_ptr<Memory> &source,
+-              unsigned width, unsigned height);
++              unsigned width, unsigned height, uint64_t token = 0);
+ };
+ class Encoder;
+ struct EncodeTask {
+@@ -217,53 +224,10 @@ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t b
+           VA_STATUS_ERROR_ALLOCATION_FAILED);
+     return std::min(std::max(preferred, minimum), limit);
+ }
+-// Persistent completion source for vaSyncSurface.
+-//
+-// V4L2 poll events are level triggered and consumed by DQBUF: another thread
+-// entering Decoder::pump() (vaQuerySurfaceStatus / vaBeginPicture / submit) can
+-// dequeue the CAPTURE buffer that a waiting sync thread was about to sleep on.
+-// The sync thread then polls a silent fd for the full poll timeout even though
+-// its surface is already complete -- a lost wakeup on every such interleaving.
+-// An eventfd keeps one wakeup pending until the waiting thread observes it, so
+-// a completion cannot be "stolen" by the thread that produced it.
+-class Completion {
+-    int fd_ = -1;
+-
+-  public:
+-    Completion() {
+-        fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+-        check(fd_ >= 0, "create decode completion event");
+-    }
+-    Completion(const Completion &) = delete;
+-    Completion &operator=(const Completion &) = delete;
+-    ~Completion() {
+-        if (fd_ >= 0)
+-            ::close(fd_);
+-    }
+-    int fd() const { return fd_; }
+-    void signal() {
+-        uint64_t one = 1;
+-        ssize_t r;
+-        do {
+-            r = ::write(fd_, &one, sizeof(one));
+-        } while (r < 0 && errno == EINTR);
+-        // A saturated counter (EAGAIN) already represents a pending wakeup.
+-        (void)r;
+-    }
+-    void drain() {
+-        uint64_t value;
+-        ssize_t r;
+-        do {
+-            r = ::read(fd_, &value, sizeof(value));
+-        } while (r < 0 && errno == EINTR);
+-        (void)value;
+-        (void)r;
+-    }
+-};
++class PictureCompletion;
+ class Decoder {
+     int fd_ = -1;
+-    Completion completion_;
+-    bool starvation_reported_ = false;
++    std::optional<std::chrono::steady_clock::time_point> starvation_started_;
+     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
+     FILE *dump_ = nullptr;
+     std::mutex mutex_;
+@@ -273,13 +237,27 @@ class Decoder {
+     VAStatus failure_ = VA_STATUS_SUCCESS;
+     uint64_t next_token_ = 1;
+     std::vector<std::shared_ptr<Memory>> output_, capture_;
+-    std::map<uint64_t, std::shared_ptr<Surface>> pending_;
++    struct PendingPicture {
++        std::shared_ptr<Surface> surface;
++        std::weak_ptr<PictureCompletion> completion;
++    };
++    using PendingPictures = std::map<uint64_t, PendingPicture>;
++    PendingPictures pending_;
+     SurfaceCopier copier_;
++    bool async_export_ = false;
++    bool pump_stop_ = false;
++    int wake_fd_ = -1;
++    std::condition_variable pump_cv_;
++    std::thread pump_thread_;
++    void start_pump_thread();
++    void stop_pump_thread();
+     void allocate(unsigned type, unsigned count, std::vector<std::shared_ptr<Memory>> &pool);
+     void configure_capture();
+     void pump(int timeout_ms);
+-    unsigned requeue();
+-    void finish_pump(bool progress);
++    void requeue();
++    void finish_pump();
++    void end_starvation(const char *reason);
++    void complete_picture(PendingPictures::iterator picture, VAStatus status);
+     void recover_picture(uint64_t token);
+     void fail(VAStatus status);
+ 
+@@ -289,8 +267,10 @@ class Decoder {
+     ~Decoder();
+     void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface);
+     void sync(const std::shared_ptr<Surface> &surface);
++    void drain_to(size_t max_pending);
+     void finish();
+     void refresh();
++    bool async_export() const { return async_export_; }
+ };
+ std::string find_device(bool &av1);
+ std::string find_encoder_device();
+diff --git a/src/surface-copy.cpp b/src/surface-copy.cpp
+index d6c6ff5..806a99e 100644
+--- a/src/surface-copy.cpp
++++ b/src/surface-copy.cpp
+@@ -4,7 +4,11 @@
+ #include <sys/ioctl.h>
+ #include <poll.h>
+ #include <unistd.h>
++#include <atomic>
+ #include <cerrno>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
+ 
+ namespace irisva {
+ void wait_surface_access(const Memory &memory, short events) {
+@@ -118,6 +122,112 @@ void fill_neutral_surface(Memory &memory, unsigned width, unsigned height) {
+     }
+     write.finish();
+ }
++namespace {
++void copy_plane_rows(uint8_t *dst_base, const uint8_t *src_base, unsigned dst_stride,
++                     unsigned src_stride, unsigned row_bytes, unsigned row_begin,
++                     unsigned row_end) {
++    if (row_begin >= row_end)
++        return;
++    if (dst_stride == src_stride && row_bytes == src_stride) {
++        std::memcpy(dst_base + size_t(row_begin) * dst_stride,
++                    src_base + size_t(row_begin) * src_stride,
++                    size_t(row_end - row_begin) * row_bytes);
++        return;
++    }
++    for (unsigned row = row_begin; row < row_end; ++row)
++        std::memcpy(dst_base + size_t(row) * dst_stride,
++                    src_base + size_t(row) * src_stride, row_bytes);
++}
++
++class CopyPool {
++  public:
++    static constexpr unsigned kThreads = 4;
++    CopyPool() {
++        for (unsigned i = 0; i < kThreads - 1; ++i) {
++            workers_.emplace_back([this, i] {
++                uint64_t seen = 0;
++                for (;;) {
++                    std::unique_lock<std::mutex> lock(mutex_);
++                    cv_.wait(lock, [&] { return stop_ || gen_ != seen; });
++                    if (stop_)
++                        return;
++                    seen = gen_;
++                    auto job = job_;
++                    lock.unlock();
++                    run_slice(job, i + 1);
++                    if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++                        std::lock_guard<std::mutex> done_lock(done_mutex_);
++                        done_cv_.notify_one();
++                    }
++                }
++            });
++        }
++    }
++    ~CopyPool() {
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stop_ = true;
++        }
++        cv_.notify_all();
++        for (auto &w : workers_)
++            w.join();
++    }
++    void copy(uint8_t *dst_base, const uint8_t *src_base, unsigned dst_stride,
++              unsigned src_stride, unsigned row_bytes, unsigned rows) {
++        if (rows < 256) {
++            copy_plane_rows(dst_base, src_base, dst_stride, src_stride, row_bytes, 0, rows);
++            return;
++        }
++        std::lock_guard<std::mutex> call_lock(call_mutex_);
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            job_ = {dst_base, src_base, dst_stride, src_stride, row_bytes, rows};
++            remaining_.store(kThreads - 1, std::memory_order_release);
++            ++gen_;
++        }
++        cv_.notify_all();
++        run_slice(job_, 0);
++        if (remaining_.load(std::memory_order_acquire) != 0) {
++            std::unique_lock<std::mutex> done_lock(done_mutex_);
++            done_cv_.wait(done_lock, [&] {
++                return remaining_.load(std::memory_order_acquire) == 0;
++            });
++        }
++    }
++
++  private:
++    struct Job {
++        uint8_t *dst_base;
++        const uint8_t *src_base;
++        unsigned dst_stride;
++        unsigned src_stride;
++        unsigned row_bytes;
++        unsigned rows;
++    };
++    static void run_slice(const Job &j, unsigned tid) {
++        unsigned begin = (j.rows * tid) / kThreads;
++        unsigned end = (j.rows * (tid + 1)) / kThreads;
++        copy_plane_rows(j.dst_base, j.src_base, j.dst_stride, j.src_stride, j.row_bytes, begin,
++                        end);
++    }
++    std::mutex call_mutex_;
++    std::mutex mutex_;
++    std::condition_variable cv_;
++    std::mutex done_mutex_;
++    std::condition_variable done_cv_;
++    std::vector<std::thread> workers_;
++    Job job_{};
++    uint64_t gen_ = 0;
++    bool stop_ = false;
++    std::atomic<unsigned> remaining_{0};
++};
++
++CopyPool &copy_pool() {
++    static CopyPool pool;
++    return pool;
++}
++} // namespace
++
+ void copy_surface(Memory &destination, Memory &source, unsigned width, unsigned height) {
+     check(destination.fourcc == source.fourcc &&
+               (source.fourcc == VA_FOURCC_NV12 || source.fourcc == VA_FOURCC_P010),
+@@ -130,14 +240,14 @@ void copy_surface(Memory &destination, Memory &source, unsigned width, unsigned
+     auto *dst = destination.map();
+     CpuAccess read(source, DMA_BUF_SYNC_READ);
+     CpuAccess write(destination, DMA_BUF_SYNC_WRITE);
++    auto &pool = copy_pool();
+     for (unsigned plane = 0; plane < 2; ++plane) {
+         size_t src_offset = plane ? source.chroma() : source.data_offset;
+         size_t dst_offset = plane ? destination.chroma() : destination.data_offset;
+         unsigned rows = plane ? (height + 1) / 2 : height;
+         unsigned row_bytes = (plane ? ((width + 1) & ~1u) : width) * bytes;
+-        for (unsigned row = 0; row < rows; ++row)
+-            std::memcpy(dst + dst_offset + size_t(row) * destination.stride,
+-                        src + src_offset + size_t(row) * source.stride, row_bytes);
++        pool.copy(dst + dst_offset, src + src_offset, destination.stride, source.stride, row_bytes,
++                  rows);
+     }
+     write.finish();
+     read.finish();
+diff --git a/tests/decoder/completion.cpp b/tests/decoder/completion.cpp
+index ede64ce..a3e742e 100644
+--- a/tests/decoder/completion.cpp
++++ b/tests/decoder/completion.cpp
+@@ -1,67 +1,254 @@
+ // SPDX-License-Identifier: MIT
+-// Host regression test for the persistent decode-completion event source.
+-//
+-// Reproduces the interleaving behind the 4K VP9 sync stall: another thread
+-// consumes the V4L2 completion event before the waiting thread reaches poll().
+-// With a bare V4L2 fd the wait sleeps for the whole poll timeout; with the
+-// eventfd the wakeup is still pending.
+ #include "../../src/internal.hpp"
+ #include <cassert>
+-#include <chrono>
+-#include <cstdio>
++#include <cerrno>
++#include <condition_variable>
++#include <cstdarg>
++#include <deque>
++#include <linux/videodev2.h>
+ #include <poll.h>
++#include <sys/ioctl.h>
+ #include <thread>
++#include <unistd.h>
+ 
+-using clk = std::chrono::steady_clock;
++namespace {
++using irisva::Decoder;
++using irisva::Error;
++using irisva::Surface;
++constexpr unsigned capture = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++constexpr unsigned output = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+ 
+-static pollfd wait_for(const irisva::Completion &c, int timeout_ms) {
+-    pollfd p{c.fd(), POLLIN, 0};
+-    int r;
+-    do {
+-        r = poll(&p, 1, timeout_ms);
+-    } while (r < 0 && errno == EINTR);
+-    assert(r >= 0);
+-    return p;
++struct CaptureResult {
++    unsigned index;
++    uint64_t token;
++    unsigned flags = 0;
++};
++
++struct Device {
++    std::deque<CaptureResult> completed;
++    unsigned output_count = 0;
++    bool source_change = false;
++    bool fail_capture_qbuf = false;
++};
++Device device;
++
++// Hold sync between releasing its mutex and polling. The test controls which
++// waiter can reach the kernel, with the mocked V4L2 fd already drained.
++struct PollGate {
++    std::mutex mutex;
++    std::condition_variable changed;
++    bool entered = false;
++    bool released = false;
++    bool notified = false;
++
++    void before_poll() {
++        std::unique_lock<std::mutex> lock(mutex);
++        assert(!entered);
++        entered = true;
++        changed.notify_one();
++        changed.wait(lock, [&] { return released; });
++    }
++
++    void wait_until_entered() {
++        std::unique_lock<std::mutex> lock(mutex);
++        changed.wait(lock, [&] { return entered; });
++    }
++
++    void release() {
++        std::lock_guard<std::mutex> lock(mutex);
++        released = true;
++        changed.notify_one();
++    }
++};
++thread_local PollGate *poll_gate = nullptr;
++
++struct Waiter {
++    PollGate gate;
++    VAStatus status = VA_STATUS_SUCCESS;
++    std::thread thread;
++
++    Waiter(Decoder &decoder, const std::shared_ptr<Surface> &surface)
++        : thread([this, &decoder, surface] {
++              poll_gate = &gate;
++              try {
++                  decoder.sync(surface);
++              } catch (const Error &error) {
++                  status = error.status;
++              }
++          }) {
++        gate.wait_until_entered();
++    }
++
++    void resume() {
++        gate.release();
++        thread.join();
++    }
++};
++
++bool two_waiters(bool same_surface) {
++    device = {};
++    Decoder decoder("/dev/zero", 128, 128, 2, VAProfileVP9Profile0, VA_RT_FORMAT_YUV420, -1);
++    auto first = std::make_shared<Surface>();
++    auto second = same_surface ? first : std::make_shared<Surface>();
++    decoder.submit({0}, first);
++    if (!same_surface)
++        decoder.submit({0}, second);
++
++    Waiter a(decoder, first);
++    Waiter b(decoder, second);
++    device.completed.push_back({0, first->token});
++    if (!same_surface)
++        device.completed.push_back({1, second->token});
++    decoder.refresh();
++    assert(!first->pending && !second->pending && device.completed.empty());
++
++    a.resume(); // Allow A to consume its notification before B can poll.
++    b.resume();
++    assert(a.gate.notified && a.status == VA_STATUS_SUCCESS && b.status == VA_STATUS_SUCCESS);
++    return b.gate.notified;
+ }
+ 
+-int main() {
+-    using irisva::Completion;
+-    // A signal produced before poll() must remain visible (level triggered).
+-    {
+-        Completion c;
+-        assert(c.fd() >= 0);
+-        c.signal();
+-        auto p = wait_for(c, 10);
+-        assert(p.revents & POLLIN);
+-        c.drain();
+-        auto q = wait_for(c, 10);
+-        assert(!(q.revents & POLLIN));
++bool pump_failure(bool fail_copy) {
++    device = {};
++    Decoder decoder("/dev/zero", 128, 128, 1, VAProfileVP9Profile0, VA_RT_FORMAT_YUV420, -1);
++    auto surface = std::make_shared<Surface>();
++    surface->persistent_export = fail_copy; // Missing destination makes the copy fail.
++    decoder.submit({0}, surface);
++
++    Waiter waiter(decoder, surface);
++    device.completed.push_back({0, surface->token});
++    if (!fail_copy) {
++        // The second CAPTURE has an already completed token and is recyclable.
++        device.completed.push_back({1, surface->token});
++        device.fail_capture_qbuf = true;
++    }
++    bool threw = false;
++    try {
++        decoder.refresh();
++    } catch (const Error &error) {
++        assert(error.status == VA_STATUS_ERROR_OPERATION_FAILED);
++        threw = true;
++    }
++    assert(threw && !surface->pending);
++    waiter.resume();
++    assert(waiter.status == (fail_copy ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS));
++    return waiter.gate.notified;
++}
++
++bool missing_at_last() {
++    device = {};
++    Decoder decoder("/dev/zero", 128, 128, 1, VAProfileVP9Profile0, VA_RT_FORMAT_YUV420, -1);
++    auto surface = std::make_shared<Surface>();
++    decoder.submit({0}, surface);
++
++    Waiter waiter(decoder, surface);
++    device.completed.push_back({0, 0, V4L2_BUF_FLAG_LAST});
++    decoder.refresh();
++    waiter.resume();
++    assert(waiter.status == VA_STATUS_ERROR_DECODING_ERROR);
++    return waiter.gate.notified && !surface->pending;
++}
++} // namespace
++
++extern "C" int __real_poll(pollfd *, nfds_t, int);
++
++extern "C" int __wrap_poll(pollfd *fds, nfds_t count, int) {
++    if (!poll_gate)
++        return 0; // Initial SOURCE_CHANGE is supplied by DQEVENT.
++    poll_gate->before_poll();
++    assert(count == 2);
++    fds[0].revents = 0;
++    // A zero-time probe measures missed readiness without a scheduler deadline.
++    int result = __real_poll(fds + 1, 1, 0);
++    assert(result >= 0);
++    poll_gate->notified = fds[1].revents & POLLIN;
++    return result;
++}
++
++extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
++    va_list args;
++    va_start(args, request);
++    auto *arg = va_arg(args, void *);
++    va_end(args);
++    switch (request) {
++    case VIDIOC_SUBSCRIBE_EVENT:
++    case VIDIOC_S_FMT:
++    case VIDIOC_S_CTRL:
++    case VIDIOC_REQBUFS:
++    case VIDIOC_STREAMON:
++    case VIDIOC_STREAMOFF:
++        return 0;
++    case VIDIOC_G_FMT: {
++        auto &format = static_cast<v4l2_format *>(arg)->fmt.pix_mp;
++        format.width = format.height = 128;
++        format.num_planes = 1;
++        format.plane_fmt[0].sizeimage = 128 * 128 * 3 / 2;
++        format.plane_fmt[0].bytesperline = 128;
++        return 0;
++    }
++    case VIDIOC_G_CTRL:
++        static_cast<v4l2_control *>(arg)->value = 1;
++        return 0;
++    case VIDIOC_QUERYBUF:
++        static_cast<v4l2_buffer *>(arg)->m.planes[0].length = 128 * 128 * 3 / 2;
++        return 0;
++    case VIDIOC_EXPBUF:
++        static_cast<v4l2_exportbuffer *>(arg)->fd = dup(fd);
++        assert(static_cast<v4l2_exportbuffer *>(arg)->fd >= 0);
++        return 0;
++    case VIDIOC_DQEVENT:
++        if (device.source_change) {
++            device.source_change = false;
++            static_cast<v4l2_event *>(arg)->type = V4L2_EVENT_SOURCE_CHANGE;
++            return 0;
++        }
++        break;
++    case VIDIOC_QBUF: {
++        auto &buffer = *static_cast<v4l2_buffer *>(arg);
++        if (buffer.type == output && device.output_count++ == 0)
++            device.source_change = true;
++        if (buffer.type == capture && device.fail_capture_qbuf) {
++            device.fail_capture_qbuf = false;
++            errno = EIO;
++            return -1;
++        }
++        return 0;
+     }
+-    // The lost-wakeup interleaving: the producer signals while the consumer is
+-    // between "check pending" and "sleep". The consumer must wake immediately.
+-    for (int i = 0; i < 200; ++i) {
+-        Completion c;
+-        auto start = clk::now();
+-        std::thread producer([&c]() {
+-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+-            c.signal();
+-        });
+-        auto p = wait_for(c, 200);
+-        producer.join();
+-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - start);
+-        assert(p.revents & POLLIN);
+-        // Without the persistent event source this would take the full 200 ms.
+-        assert(elapsed.count() < 100);
+-        c.drain();
++    case VIDIOC_DQBUF: {
++        auto &buffer = *static_cast<v4l2_buffer *>(arg);
++        if (buffer.type == capture && !device.completed.empty()) {
++            auto result = device.completed.front();
++            device.completed.pop_front();
++            buffer.index = result.index;
++            buffer.timestamp.tv_usec = result.token;
++            buffer.flags = result.flags;
++            buffer.m.planes[0].bytesused = result.token ? 1 : 0;
++            return 0;
++        }
++        break;
+     }
+-    // Saturating the counter must not make signal() fail or lose the wakeup.
+-    {
+-        Completion c;
+-        for (int i = 0; i < 1000; ++i)
+-            c.signal();
+-        auto p = wait_for(c, 10);
+-        assert(p.revents & POLLIN);
+-        c.drain();
++    default:
++        assert(false && "unexpected ioctl");
++    }
++    errno = EAGAIN;
++    return -1;
++}
++
++int main() {
++    const struct {
++        const char *name;
++        bool passed;
++    } results[] = {
++        {"two waiters on different surfaces", two_waiters(false)},
++        {"two waiters on the same surface", two_waiters(true)},
++        {"completion followed by CAPTURE QBUF failure", pump_failure(false)},
++        {"persistent surface copy failure", pump_failure(true)},
++        {"missing picture at CAPTURE LAST", missing_at_last()},
++    };
++    bool passed = true;
++    for (const auto &result : results) {
++        std::printf("%s: %s\n", result.name, result.passed ? "PASS" : "FAIL");
++        passed &= result.passed;
+     }
+-    std::puts("completion wakeup: OK");
++    return passed ? 0 : 1;
+ }

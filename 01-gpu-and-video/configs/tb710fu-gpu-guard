@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# TB710FU GPU Hardening Login Guard (verify Mesa 26.3.3+ integrity & self-heal drifted configs)
+# Usage: tb710fu-gpu-guard [--check]
+set -euo pipefail
+
+USER_HOME="${HOME}"
+STATE_DIR="${XDG_CONFIG_HOME:-$USER_HOME/.config}/tb710fu-gpu-opt"
+GOLDEN_DIR="$STATE_DIR/golden"
+MANIFEST="$STATE_DIR/mesa.sha256"
+CHECK_ONLY=0
+[[ "${1:-}" == "--check" ]] && CHECK_ONLY=1
+
+log() { echo "[tb710fu-gpu-guard] $*"; }
+
+# 1. Verify custom Mesa binary integrity if manifest exists; never force broken driver paths
+if [[ -f "$MANIFEST" ]]; then
+  if ! sha256sum -c --quiet "$MANIFEST" 2>/dev/null; then
+    log "ERROR: Custom Mesa binary integrity check FAILED ($MANIFEST). Refusing to enforce custom Mesa!"
+    exit 1
+  fi
+fi
+
+# 2. Verify/heal user-level configs & launchers against golden snapshots installed by apply.sh
+PAIRS=(
+  "$GOLDEN_DIR/tb710fu-mesa-run:$USER_HOME/.local/bin/tb710fu-mesa-run:0755"
+  "$GOLDEN_DIR/google-chrome-stable:$USER_HOME/.local/bin/google-chrome-stable:0755"
+  "$GOLDEN_DIR/.drirc:$USER_HOME/.drirc:0644"
+  "$GOLDEN_DIR/80-tb710fu-gpu.conf:$USER_HOME/.config/environment.d/80-tb710fu-gpu.conf:0644"
+  "$GOLDEN_DIR/chrome-flags.conf:$USER_HOME/.config/chrome-flags.conf:0644"
+  "$GOLDEN_DIR/google-chrome.desktop:$USER_HOME/.local/share/applications/google-chrome.desktop:0644"
+)
+
+DRIFT=0
+HEALED=0
+DESKTOP_CHANGED=0
+
+for entry in "${PAIRS[@]}"; do
+  IFS=':' read -r src dst mode <<< "$entry"
+  if [[ ! -f "$src" ]]; then
+    continue
+  fi
+  if [[ ! -f "$dst" ]] || ! cmp -s "$src" "$dst"; then
+    DRIFT=$((DRIFT + 1))
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+      log "DRIFT: $dst differs from golden $src"
+    else
+      mkdir -p "$(dirname "$dst")"
+      install -m "$mode" "$src" "$dst"
+      HEALED=$((HEALED + 1))
+      log "HEALED: restored $dst"
+      [[ "$dst" == *.desktop ]] && DESKTOP_CHANGED=1
+    fi
+  fi
+done
+
+LINK="$USER_HOME/.local/bin/google-chrome"
+if [[ ! -L "$LINK" ]] || [[ "$(readlink "$LINK")" != "google-chrome-stable" ]]; then
+  DRIFT=$((DRIFT + 1))
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    log "DRIFT: $LINK symlink missing or wrong target"
+  else
+    ln -sfn google-chrome-stable "$LINK"
+    HEALED=$((HEALED + 1))
+    log "HEALED: restored symlink $LINK -> google-chrome-stable"
+  fi
+fi
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  if [[ "$DRIFT" -eq 0 ]]; then
+    log "OK: Mesa integrity and hardened GPU configs verified."
+    exit 0
+  else
+    log "FAIL: $DRIFT config drift(s) detected."
+    exit 2
+  fi
+fi
+
+if [[ "$DESKTOP_CHANGED" -eq 1 ]]; then
+  update-desktop-database "$USER_HOME/.local/share/applications" 2>/dev/null || true
+fi
+
+if [[ "$HEALED" -eq 0 ]]; then
+  log "OK: GPU hardening verified, 0 drifts."
+else
+  log "OK: GPU hardening verified, self-healed $HEALED file(s)."
+fi

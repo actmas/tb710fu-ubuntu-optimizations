@@ -1,0 +1,34 @@
+From 50703e7617b2c9790242f4f70cfa255ea06085d3 Mon Sep 17 00:00:00 2001
+From: TB710FU Build <build@tb710fu.local>
+Date: Wed, 23 Dec 2026 23:14:12 -0500
+Subject: [PATCH] tb710fu: disable explicit sync heuristic for gnome-shell and
+ chrome (#16387)
+
+---
+ src/gallium/drivers/freedreno/00-msm-defaults.conf | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/gallium/drivers/freedreno/00-msm-defaults.conf b/src/gallium/drivers/freedreno/00-msm-defaults.conf
+index ca7638d..19a560a 100644
+--- a/src/gallium/drivers/freedreno/00-msm-defaults.conf
++++ b/src/gallium/drivers/freedreno/00-msm-defaults.conf
+@@ -67,6 +67,7 @@
+         </application>
+         <application name="Chromium" executable="chrome">
+             <option name="force_gl_vendor" value="angleisbroken"/>
++            <option name="disable_explicit_sync_heuristic" value="true"/>
+         </application>
+         <application name="VS Code" executable="code">
+             <option name="force_gl_vendor" value="angleisbroken"/>
+@@ -89,5 +90,8 @@
+         <application name="Xwayland" executable="Xwayland">
+             <option name="disable_explicit_sync_heuristic" value="true"/>
+         </application>
++        <application name="GNOME Shell" executable="gnome-shell">
++            <option name="disable_explicit_sync_heuristic" value="true"/>
++        </application>
+     </device>
+ </driconf>
+-- 
+2.53.0
+

@@ -1,0 +1,9 @@
+# Example desktop launcher for Electron / Chromium-based apps on TB710FU (Adreno 750)
+# Runs via Turnip Vulkan + Zink OpenGL-on-Vulkan with Mesa 26.3.3+ to avoid partial-swap artifacts.
+# Copy to ~/.local/share/applications/<your-app>.desktop and replace /path/to/your-electron-app.
+[Desktop Entry]
+Name=Electron App (TB710FU Zink)
+Exec=/home/<your-user>/.local/bin/tb710fu-mesa-run --zink /path/to/your-electron-app --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 %U
+Terminal=false
+Type=Application
+Categories=Utility;

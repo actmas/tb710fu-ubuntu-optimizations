@@ -1,0 +1,18 @@
+# Local backups & runtime logs
+backups/
+backup/
+logs/
+*.bak
+*.bak-*
+*.orig
+*.log
+
+# Python / GJS / Build artifacts
+__pycache__/
+*.py[cod]
+*.swp
+*.swo
+.DS_Store
+*.deb
+*.zip
+*.tar.gz

@@ -1,0 +1,20 @@
+[Unit]
+Description=TB710FU Offline Charging Mode (PMK8550 PON FIFO)
+DefaultDependencies=no
+After=local-fs.target sys-kernel-debug.mount systemd-journald.service systemd-udevd.service systemd-udev-trigger.service sysinit.target dbus.socket dbus-broker.service
+Before=basic.target tb-panel-cycle.service display-manager.service multi-user.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+TimeoutStopSec=5
+KillSignal=SIGTERM
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/tb-charger-mode.py run
+RemainAfterExit=yes
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=basic.target
