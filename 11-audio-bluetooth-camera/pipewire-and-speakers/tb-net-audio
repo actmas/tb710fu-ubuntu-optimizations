@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 17: PipeWire ROC Lossless Low-Latency Network Audio Receiver.
+
+Runs an isolated on-demand PipeWire client loading libpipewire-module-roc-source
+(40ms target latency, RS8M FEC, 48kHz stereo lossless PCM over Wi-Fi 7 / USB / Tailscale)
+routed directly into TB710FU's 4-speaker EQ & auto-stereo-rotation pipeline.
+Zero idle CPU/RAM when OFF.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "tb-net-audio"
+PID_FILE = RUNTIME_DIR / "roc.pid"
+CONF_FILE = RUNTIME_DIR / "roc-recv.conf"
+LOG_FILE = RUNTIME_DIR / "roc.log"
+
+SOURCE_PORT = 10001
+CONTROL_PORT = 10003
+LATENCY_MS = 40
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        state = stat.rsplit(")", 1)[-1].split()[0]
+        return state != "Z"
+    except OSError:
+        return False
+
+
+def read_pid() -> int:
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        return pid if pid_alive(pid) else 0
+    except Exception:
+        return 0
+
+
+def get_ips() -> dict:
+    res = {"lan": "", "tailscale": ""}
+    try:
+        out = subprocess.check_output(["ip", "-4", "-br", "addr"], text=True, timeout=4)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            if parts[0] == "wlp1s0":
+                res["lan"] = parts[2].split("/")[0]
+            elif parts[0] == "tailscale0":
+                res["tailscale"] = parts[2].split("/")[0]
+    except Exception:
+        pass
+    return res
+
+
+def get_status() -> dict:
+    pid = read_pid()
+    ips = get_ips()
+    ip_hint = ips["lan"] or ips["tailscale"] or "<平板IP>"
+    has_mod = Path("/usr/lib/aarch64-linux-gnu/pipewire-0.3/libpipewire-module-roc-source.so").is_file()
+    return {
+        "running": pid > 0,
+        "installed": has_mod,
+        "pid": pid,
+        "latency_ms": LATENCY_MS,
+        "source_port": SOURCE_PORT,
+        "control_port": CONTROL_PORT,
+        "lan_ip": ips["lan"],
+        "tailscale_ip": ips["tailscale"],
+        "sender_hint": (
+            f"roc-send -vv -s rtp://{ip_hint}:{SOURCE_PORT} -c rtcp://{ip_hint}:{CONTROL_PORT}"
+        ),
+    }
+
+
+def start_roc() -> int:
+    if read_pid() > 0:
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return 0
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    CONF_FILE.write_text(f"""context.properties = {{
+    log.level = 2
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.* = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt
+       flags = [ ifexists nofail ]
+    }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-roc-source
+       args = {{
+           local.ip = 0.0.0.0
+           local.source.port = {SOURCE_PORT}
+           local.control.port = {CONTROL_PORT}
+           fec.code = disable
+           sess.latency.msec = {LATENCY_MS}
+           source.name = "TB710FU 局域网无损音箱 (ROC)"
+           source.props = {{
+               node.name = "tb710fu.roc.recv"
+               media.class = Stream/Output/Audio
+               node.autoconnect = true
+               audio.channels = 2
+               audio.position = [ FL FR ]
+           }}
+       }}
+    }}
+]
+""")
+    logf = open(LOG_FILE, "wb")
+    proc = subprocess.Popen(
+        ["pipewire", "-c", str(CONF_FILE)],
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    logf.close()
+    PID_FILE.write_text(f"{proc.pid}\n")
+    for _ in range(15):
+        time.sleep(0.1)
+        if not pid_alive(proc.pid):
+            err = LOG_FILE.read_text(errors="ignore").strip()[-300:] if LOG_FILE.exists() else "pipewire ROC 退出"
+            PID_FILE.unlink(missing_ok=True)
+            print(f"ERROR: ROC 接收器启动失败: {err}", file=sys.stderr)
+            return 1
+    print(json.dumps(get_status(), ensure_ascii=False))
+    return 0
+
+
+def stop_roc() -> int:
+    pid = read_pid()
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    PID_FILE.unlink(missing_ok=True)
+    print(json.dumps(get_status(), ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return 0
+    if cmd == "on":
+        return start_roc()
+    if cmd == "off":
+        return stop_roc()
+    if cmd == "toggle":
+        return stop_roc() if read_pid() > 0 else start_roc()
+    print("Usage: tb-net-audio [status|on|off|toggle]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

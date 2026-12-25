@@ -60,6 +60,24 @@ sudo ./scripts/rollback.sh
 
 ### 按需单开关微调（修改 `/etc/tb-powerd.conf` 的 `[standby]` 段即可，无需改代码）
 - `bt_power_off_on_battery_suspend = true|false`
+- `quiesce_pipewire_speaker_on_suspend = true|false`（V2.5 新增）
+- `verify_aw882xx_on_resume = true|false`（V2.5 新增）
 - `collapse_soundwire_audio = true|false`
 - `mask_mhi0_wakeup = true|false`
 - `quiesce_adsp_sensors = true|false`
+
+---
+
+## 5. V2.5 实测复盘与全音频/ADSP 休眠闭环（2026-12-24）
+
+### 5.1 V2.4 首轮 10.3h 长睡实测结果（`2026-12-24 09:31:20 → 19:49:10`）
+- **纯 `s2idle` 实测**：`37,065.52 s`（10.30 h），电量 `98% → 94%`（`-4%`），均功 **`147.2 mW`（`0.39%/h`）**，较前一日基线（`350–370 mW`）降低约 58–60%，刷新全机历史最佳（原 `210 mW`）。
+- **定位的剩余阻塞根因**：
+  1. `/etc/wireplumber/wireplumber.conf.d/50-tb710fu-audio.conf` 与 `99-tb710fu-clean-speaker.conf` 为避免 4 颗 AW882xx 功放在亮屏反复休眠/唤醒时 TDM PLL 失锁，设置了 `session.suspend-timeout-seconds = 0`，导致登录后 `/proc/asound/card0/pcm0p/sub0/status` 24×7 保持 `state: RUNNING`。
+  2. 反汇编 `q6apm-dai.ko`、`q6apm-lpass-dais.ko` 与 `snd-soc-aw882xx.ko` 证实：`SNDRV_PCM_TRIGGER_SUSPEND` 与 `do_pcm_suspend` 均不关闭 Q6APM 图、不停 SECONDARY TDM 时钟、也不调用 `aw882xx_device_stop()`，只有在 `pcm0p` 真正关闭时才下电 4 颗功放（`reg:0x01=0x0000, reg:0x04=0xd353`）并释放 ADSP Q6APM 图。
+  3. 同时 V2.4 的 `audio_pcm_running()` 命中常开的 `pcm0p` 后直接跳过了 SoundWire/LPASS 折叠（`skipped (ALSA PCM active)`），使整段 10.3h 内 `adsp` / `adsp_island` / `cxsd` / `aosd` 均为 `0.0 s`（对比开机登录后打开 `pcm0p` 前 `adsp` 已正常睡眠 112.5 万次 / `11,433 s`）。
+
+### 5.2 V2.5 治理方案（零改动亮屏防护 + 硬件寄存器闭环自愈）
+1. **休眠前 PipeWire 静音折叠 (`tb_powerd.py`)**：在 `PrepareForSleep(true)` 持有 `delay` 抑制锁期间，仅对 `alsa_output.platform-sound.pro-output-0` 执行 `pactl suspend-sink ... 1`，使 `/dev/snd/pcmC0D0p` 立即关闭 → 触发 `aw882xx_device_stop()`（4 颗功放全部进 `PWDN=1/AMPPD=1`）、`q6apm_graph_close()` 与 `q6apm_lpass_dai_disable_clocks()`，并持久化 `/run/tb-powerd/audio-resume-state.json`（兼容快速重睡与进程重启自恢复）。亮屏期仍完整保留 `session.suspend-timeout-seconds = 0`。
+2. **唤醒后异步预热 + AW882xx 四路 PLL 硬件自愈 (`tb_powerd.py --restore-speaker`)**：唤醒 2 秒稳态后异步执行 `pactl suspend-sink ... 0` + `150 ms` 纯零幅数字静音 `pacat` 预热重新打开 `pcm0p`，随后读取 `0-0034..0-0037/reg` 校验 `reg:0x01`（`0x0211`: `SWS+CLKS+PLLS`）与 `reg:0x04`（`PWDN/AMPPD/HMUTE=0`）；若任意单路出现偶发 PLL 失锁，立即在 TDM 时钟已稳定状态下调用 `amixer -c 0 cset name=aw_dev_${i}_switch 0 → 1` 触发单路 `aw882xx_start_pa()` 自愈（反汇编与实机验证均保留板级 `0x05` 增益与 `0x07` TDM 时隙配置）。
+3. **SoundWire 折叠判定解耦 + 遥测补全 (`tb_power_sleep_hook.sh` / `tb_powerctl.py`)**：`soundwire_pcm_running()` 仅由 SoundWire/编解码器 PCM（`pcm1p`/`pcm2c` 等）门控，不再被 `card0/pcm0p`（主 TLMM `f100000.pinctrl` + I2C AW882xx）误阻塞；`cycles.jsonl` 与 `tb-powerctl standby-audit` 新增 `pcm0p` 状态与 4 颗 AW882xx 寄存器遥测。

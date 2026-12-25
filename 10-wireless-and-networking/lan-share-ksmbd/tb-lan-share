@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""TB710FU In-Kernel SMB3 (ksmbd.ko) On-Demand High-Speed LAN Share Manager (Wave 9 hardened).
+
+Uses the Linux in-kernel ksmbd.ko server (built in Wave 1 Phase 2) with zero background
+overhead when off. Strictly isolated via nftables `table inet tb_lan_share` so TCP/445
+is ONLY accessible from private LAN / hotspot / USB-NCM / Tailscale ranges.
+Wave 9 hardening:
+  - /etc/tb710fu/lan-share.json stored 0600 (root-only, no world-readable password)
+  - get_lan_ips() only returns UP interfaces with live carrier (excludes disconnected usb0)
+  - stop_share() also unloads idle ksmbd.ko for zero kernel memory footprint
+"""
+import argparse
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONF_DIR = Path("/etc/tb710fu")
+META_FILE = CONF_DIR / "lan-share.json"
+KSMBD_DIR = Path("/etc/ksmbd")
+KSMBD_CONF = KSMBD_DIR / "ksmbd.conf"
+KSMBD_PWD = KSMBD_DIR / "ksmbdpwd.db"
+NFT_TABLE = "tb_lan_share"
+def _resolve_default_user():
+    u = os.environ.get("TB_TARGET_USER") or os.environ.get("SUDO_USER") or ""
+    if u and u != "root":
+        try:
+            pw = pwd.getpwnam(u)
+            return pw.pw_name, pw.pw_dir
+        except KeyError:
+            pass
+    for pw in pwd.getpwall():
+        if 1000 <= pw.pw_uid < 60000 and Path(pw.pw_dir).is_dir():
+            return pw.pw_name, pw.pw_dir
+    return "root", "/root"
+
+
+DEFAULT_USER, DEFAULT_HOME = _resolve_default_user()
+DEFAULT_SHARE_DIR = next(
+    (str(p) for p in (Path(DEFAULT_HOME) / "Public", Path(DEFAULT_HOME) / "公共") if p.is_dir()),
+    str(Path(DEFAULT_HOME) / "Public"),
+)
+
+
+def run(cmd, check=False, timeout=15):
+    return subprocess.run(cmd, check=check, text=True, capture_output=True, timeout=timeout)
+
+
+def load_meta() -> dict:
+    meta = {
+        "user": DEFAULT_USER,
+        "password": "",
+        "share_name": "TB710FU",
+        "share_path": DEFAULT_SHARE_DIR,
+    }
+    if META_FILE.is_file():
+        try:
+            data = json.loads(META_FILE.read_text())
+            if isinstance(data, dict):
+                meta.update({k: v for k, v in data.items() if k in meta})
+        except (OSError, ValueError):
+            pass
+    if not meta["password"]:
+        meta["password"] = "tb" + "".join(secrets.choice("23456789abcdefghjkmnpqrstuvwxyz") for _ in range(6))
+    return meta
+
+
+def save_meta(meta: dict):
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = META_FILE.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(META_FILE)
+
+
+def get_lan_ips() -> list[str]:
+    ips = []
+    for dev in ("wlp1s0", "ap0", "tailscale0", "usb0"):
+        if dev == "usb0":
+            try:
+                if Path("/sys/class/net/usb0/carrier").read_text().strip() != "1":
+                    continue
+            except OSError:
+                continue
+        p = run(["ip", "-4", "-o", "addr", "show", "up", "dev", dev])
+        for line in (p.stdout or "").splitlines():
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+            if m and m.group(1) not in ips:
+                ips.append(m.group(1))
+    return ips
+
+
+def is_running() -> bool:
+    p = run(["pgrep", "-x", "ksmbd.mountd"])
+    return p.returncode == 0 and bool((p.stdout or "").strip())
+
+
+def get_status() -> dict:
+    meta = load_meta()
+    running = is_running()
+    ips = get_lan_ips()
+    primary_ip = ips[0] if ips else "127.0.0.1"
+    return {
+        "running": running,
+        "installed": bool(shutil.which("ksmbd.mountd") and shutil.which("ksmbd.adduser")),
+        "user": meta["user"],
+        "password": meta["password"],
+        "share_name": meta["share_name"],
+        "share_path": meta["share_path"],
+        "ips": ips,
+        "smb_url": f"smb://{primary_ip}/{meta['share_name']}",
+        "win_unc": f"\\\\{primary_ip}\\{meta['share_name']}",
+    }
+
+
+def apply_nft():
+    rules = f"""table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+
+table inet {NFT_TABLE} {{
+    chain input {{
+        type filter hook input priority -5; policy accept;
+        tcp dport 445 ip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8 }} accept
+        tcp dport 445 drop
+    }}
+}}
+"""
+    p = subprocess.run(["nft", "-f", "-"], input=rules, text=True, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"nftables setup failed: {p.stderr.strip()}")
+
+
+def write_ksmbd_config(meta: dict):
+    KSMBD_DIR.mkdir(parents=True, exist_ok=True)
+    Path(meta["share_path"]).mkdir(parents=True, exist_ok=True)
+    conf_text = f"""[global]
+    server string = TB710FU Wi-Fi 7 SMB3 Share
+    workgroup = WORKGROUP
+    server min protocol = SMB2_10
+    server max protocol = SMB3_11
+    smb2 max read = 4MB
+    smb2 max write = 4MB
+    smb2 max trans = 4MB
+    map to guest = never
+
+[{meta['share_name']}]
+    comment = TB710FU High-Speed Shared Folder
+    path = {meta['share_path']}
+    browseable = yes
+    read only = no
+    guest ok = no
+    valid users = {meta['user']}
+    force user = {meta['user']}
+    force group = {meta['user']}
+    create mask = 0664
+    directory mask = 0775
+"""
+    KSMBD_CONF.write_text(conf_text)
+    os.chmod(KSMBD_CONF, 0o644)
+
+    # Create or update user password in ksmbdpwd.db (ksmbd-tools 3.5.6: -P pwddb, no -a/-u = upsert)
+    p = run(["ksmbd.adduser", "-P", str(KSMBD_PWD), "-p", meta["password"], meta["user"]])
+    if p.returncode != 0:
+        raise RuntimeError(f"ksmbd.adduser failed: {(p.stderr or p.stdout).strip()}")
+    if KSMBD_PWD.is_file():
+        os.chmod(KSMBD_PWD, 0o600)
+
+
+def start_share(args):
+    if os.geteuid() != 0:
+        sys.exit("ERROR: 需要 sudo 权限开启 SMB3 共享")
+    if not shutil.which("ksmbd.mountd"):
+        sys.exit("ERROR: 未安装 ksmbd-tools，请先运行 apply_wave6_system.sh")
+
+    meta = load_meta()
+    if args.password:
+        if len(args.password) < 4:
+            sys.exit("ERROR: 共享密码至少 4 位")
+        meta["password"] = args.password
+    if args.path:
+        rp = str(Path(args.path).expanduser().resolve())
+        if not rp.startswith(DEFAULT_HOME) and not rp.startswith("/srv/"):
+            sys.exit(f"ERROR: 共享目录仅限 {DEFAULT_HOME} 或 /srv 下路径")
+        meta["share_path"] = rp
+    save_meta(meta)
+
+    p = run(["modprobe", "ksmbd"])
+    if p.returncode != 0:
+        sys.exit(f"ERROR: 加载 ksmbd 内核模块失败: {p.stderr.strip()}")
+
+    write_ksmbd_config(meta)
+    apply_nft()
+
+    # Restart cleanly if already running
+    if is_running():
+        run(["ksmbd.control", "-s"])
+        run(["pkill", "-x", "ksmbd.mountd"])
+
+    p = run(["ksmbd.mountd", "-C", str(KSMBD_CONF), "-P", str(KSMBD_PWD)])
+    if p.returncode != 0:
+        run(["nft", "delete", "table", "inet", NFT_TABLE])
+        sys.exit(f"ERROR: ksmbd.mountd 启动失败: {(p.stderr or p.stdout).strip()}")
+
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def stop_share():
+    if os.geteuid() != 0:
+        sys.exit("ERROR: 需要 sudo 权限关闭 SMB3 共享")
+    if shutil.which("ksmbd.control"):
+        run(["ksmbd.control", "-s"])
+    run(["pkill", "-x", "ksmbd.mountd"])
+    run(["nft", "delete", "table", "inet", NFT_TABLE])
+    run(["modprobe", "-r", "ksmbd"])
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TB710FU In-Kernel SMB3 LAN Share")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_on = sub.add_parser("on")
+    p_on.add_argument("--password")
+    p_on.add_argument("--path")
+
+    sub.add_parser("off")
+    sub.add_parser("status")
+
+    p_pw = sub.add_parser("passwd")
+    p_pw.add_argument("password")
+
+    args = ap.parse_args()
+    cmd = args.cmd or "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+    elif cmd == "on":
+        start_share(args)
+    elif cmd == "off":
+        stop_share()
+    elif cmd == "passwd":
+        if os.geteuid() != 0:
+            sys.exit("ERROR: 需要 sudo 权限修改密码")
+        if len(args.password) < 4:
+            sys.exit("ERROR: 密码至少 4 位")
+        meta = load_meta()
+        meta["password"] = args.password
+        save_meta(meta)
+        if is_running():
+            write_ksmbd_config(meta)
+            run(["ksmbd.control", "-r"])
+        print(json.dumps(get_status(), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

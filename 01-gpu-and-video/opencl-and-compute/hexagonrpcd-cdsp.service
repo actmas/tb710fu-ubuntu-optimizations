@@ -1,0 +1,15 @@
+[Unit]
+Description=TB710FU Hexagon 45 TOPS CDSP NPU FastRPC Daemon
+After=local-fs.target systemd-udev-settle.service
+ConditionPathExists=/dev/fastrpc-cdsp
+
+[Service]
+Type=simple
+User=fastrpc
+Group=fastrpc
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-cdsp -d cdsp -R /lib/firmware/qcom/sm8650/xiaoxin/gt
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

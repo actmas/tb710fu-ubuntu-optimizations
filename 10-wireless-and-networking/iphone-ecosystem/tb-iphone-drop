@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""TB710FU Zero-App iPhone AirDrop + Bidirectional Clipboard + iOS Shortcuts Bridge.
+
+On-demand LAN/Tailscale HTTP bridge (zero idle overhead when stopped):
+- iPhone camera scans QR code -> opens Safari web portal directly (zero App Store install needed)
+- Multi-file streaming upload (photos/4K videos -> ~/下载/iPhone互传/) & download from tablet
+- Bidirectional Wayland clipboard sync (wl-copy / wl-paste + GNOME St.Clipboard fallback)
+- Push URL from iPhone straight to tablet browser
+- Clean token-authenticated REST API for iOS Shortcuts ("Back Tap" instant clipboard Handoff)
+"""
+import html
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOME = Path.home()
+CFG_DIR = HOME / ".config/tb710fu"
+CFG_FILE = CFG_DIR / "iphone-drop.json"
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+PID_FILE = RUN_DIR / "tb-iphone-drop.pid"
+LOG_FILE = RUN_DIR / "tb-iphone-drop.log"
+RECV_DIR = HOME / "下载/iPhone互传"
+PUB_DIR = next((p for p in (HOME / "Public", HOME / "公共") if p.is_dir()), HOME / "Public")
+DEFAULT_PORT = 8765
+
+
+def load_cfg() -> dict:
+    cfg = {"port": DEFAULT_PORT, "token": "", "recv_dir": str(RECV_DIR)}
+    if CFG_FILE.is_file():
+        try:
+            data = json.loads(CFG_FILE.read_text())
+            if isinstance(data, dict):
+                cfg.update({k: v for k, v in data.items() if k in cfg})
+        except (OSError, ValueError):
+            pass
+    if not cfg["token"]:
+        cfg["token"] = "".join(secrets.choice("23456789abcdefghjkmnpqrstuvwxyz") for _ in range(8))
+        save_cfg(cfg)
+    return cfg
+
+
+def save_cfg(cfg: dict):
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CFG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CFG_FILE)
+
+
+def get_lan_ips() -> dict:
+    ips = {"wifi": "", "ap": "", "tailscale": "", "all": []}
+    for key, dev in (("wifi", "wlp1s0"), ("ap", "ap0"), ("tailscale", "tailscale0")):
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "dev", dev], text=True, stderr=subprocess.DEVNULL)
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", out)
+            if m:
+                ips[key] = m.group(1)
+                ips["all"].append(m.group(1))
+        except Exception:
+            pass
+    return ips
+
+
+def get_env_wayland() -> dict:
+    env = dict(os.environ)
+    uid = os.getuid()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    return env
+
+
+def read_clipboard() -> str:
+    env = get_env_wayland()
+    try:
+        p = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2, env=env)
+        if p.returncode == 0:
+            return p.stdout
+    except Exception:
+        pass
+    return ""
+
+
+def write_clipboard(text: str) -> bool:
+    env = get_env_wayland()
+    ok = False
+    try:
+        p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        p.communicate(input=text.encode("utf-8"), timeout=2)
+        ok = (p.returncode == 0)
+    except Exception:
+        pass
+    return ok
+
+
+def notify(title: str, body: str):
+    try:
+        subprocess.run(["notify-send", "-i", "phone-symbolic", title, body],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, env=get_env_wayland())
+    except Exception:
+        pass
+
+
+def safe_filename(name: str) -> str:
+    name = os.path.basename(name or "").strip().replace("\x00", "")
+    name = re.sub(r'[<>:"/\\|?*]', "_", name)
+    if not name or name in (".", ".."):
+        name = f"iphone_{int(time.time())}.bin"
+    return name[:180]
+
+
+def unique_path(directory: Path, filename: str) -> Path:
+    p = directory / filename
+    if not p.exists():
+        return p
+    stem, suffix = p.stem, p.suffix
+    for i in range(1, 1000):
+        cand = directory / f"{stem}_{i}{suffix}"
+        if not cand.exists():
+            return cand
+    return directory / f"{stem}_{int(time.time())}{suffix}"
+
+
+def list_shared_files(recv_dir: Path) -> list[dict]:
+    items = []
+    for label, root in (("互传", recv_dir), ("共享", PUB_DIR)):
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+        except OSError:
+            continue
+        for p in entries[:40]:
+            if p.is_file() and not p.name.startswith("."):
+                try:
+                    st = p.stat()
+                    items.append({
+                        "scope": label,
+                        "name": p.name,
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                    })
+                except OSError:
+                    pass
+    return items
+
+
+HTML_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>TB710FU 隔空互传</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--fg:#111;--muted:#6e6e73;--acc:#007aff;--ok:#34c759;--brd:#e5e5ea}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--fg:#f5f5f7;--muted:#98989d;--acc:#0a84ff;--ok:#30d158;--brd:#2c2c2e}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:16px 14px 40px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:22px;margin:4px 0 4px}
+.sub{color:var(--muted);font-size:13px;margin:0 0 16px}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:14px;border:1px solid var(--brd)}
+.card h2{font-size:16px;margin:0 0 10px}
+textarea,input[type=text]{width:100%;border:1px solid var(--brd);background:var(--bg);color:var(--fg);border-radius:12px;padding:10px 12px;font-size:15px;font-family:inherit}
+textarea{min-height:84px;resize:vertical}
+.row{display:flex;gap:10px;margin-top:10px;flex-wrap:wrap}
+button,.btn{flex:1;min-width:120px;border:none;border-radius:12px;padding:11px 14px;font-size:15px;font-weight:600;background:var(--acc);color:#fff;cursor:pointer;text-align:center;text-decoration:none}
+button.sec{background:var(--bg);color:var(--fg);border:1px solid var(--brd)}
+button.ok{background:var(--ok)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#111;color:#fff;padding:10px 16px;border-radius:99px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:99;max-width:90vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toast.show{opacity:.95}
+.prog{height:6px;background:var(--brd);border-radius:99px;overflow:hidden;margin-top:10px;display:none}
+.prog>div{height:100%;background:var(--ok);width:0%;transition:width .12s}
+.flist{list-style:none;padding:0;margin:8px 0 0}
+.flist li{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--brd);gap:10px}
+.flist li:first-child{border-top:none}
+.fname{font-size:14px;word-break:break-all}
+.fmeta{font-size:12px;color:var(--muted)}
+.dl{flex:none;min-width:auto;padding:7px 12px;font-size:13px;border-radius:10px}
+</style>
+</head>
+<body>
+<h1>TB710FU 隔空互传</h1>
+<p class="sub">iPhone ↔ 联想小新 Pad Pro GT (Ubuntu) · 局域网零压缩直传</p>
+
+<div class="card">
+  <h2>📋 双向剪贴板 & 推送网址</h2>
+  <textarea id="clip" placeholder="粘贴文字或网址到这里，一键发送到平板剪贴板，或点击下方读取平板剪贴板…"></textarea>
+  <div class="row">
+    <button onclick="pushClip()">发送到平板剪贴板</button>
+    <button class="sec" onclick="pullClip()">读取平板剪贴板</button>
+    <button class="ok" onclick="openUrl()">在平板浏览器打开</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>📤 发送照片 / 视频 / 文件到平板</h2>
+  <input id="files" type="file" multiple style="display:none" onchange="uploadFiles(this.files)">
+  <div class="row" style="margin-top:0">
+    <button onclick="document.getElementById('files').click()">选择相册照片 / 视频 / 文件</button>
+  </div>
+  <div class="prog" id="prog"><div id="pbar"></div></div>
+  <div id="ustatus" class="fmeta" style="margin-top:8px">文件将原画无损保存到平板 ~/下载/iPhone互传/</div>
+</div>
+
+<div class="card">
+  <h2>📥 从平板下载文件到 iPhone</h2>
+  <div class="row" style="margin-top:0"><button class="sec" onclick="loadFiles()">刷新平板文件列表</button></div>
+  <ul class="flist" id="flist"><li class="fmeta">加载中…</li></ul>
+</div>
+
+<div class="toast" id="toast"></div>
+<script>
+const T = new URLSearchParams(location.search).get('t') || '';
+function toast(m){const el=document.getElementById('toast');el.textContent=m;el.classList.add('show');clearTimeout(window._tt);window._tt=setTimeout(()=>el.classList.remove('show'),2400);}
+async function pushClip(){
+  const txt=document.getElementById('clip').value;
+  if(!txt){toast('请先粘贴内容');return;}
+  const r=await fetch('/api/clip?t='+encodeURIComponent(T),{method:'POST',body:txt});
+  toast(r.ok?'✅ 已写入平板剪贴板（平板可直接 Ctrl+V）':'❌ 发送失败');
+}
+async function pullClip(){
+  const r=await fetch('/api/clip?t='+encodeURIComponent(T));
+  if(!r.ok){toast('❌ 读取失败');return;}
+  const txt=await r.text();
+  document.getElementById('clip').value=txt;
+  try{await navigator.clipboard.writeText(txt);toast('✅ 已同步到 iPhone 剪贴板');}
+  catch(e){toast('✅ 已拉取到文本框，可长按复制');}
+}
+async function openUrl(){
+  const txt=document.getElementById('clip').value.trim();
+  if(!txt){toast('请先粘贴网址');return;}
+  const r=await fetch('/api/open?t='+encodeURIComponent(T),{method:'POST',body:txt});
+  toast(r.ok?'🚀 已在平板浏览器打开':'❌ 请输入 http/https 网址');
+}
+function fmtSz(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(1)+' MB';return (b/1073741824).toFixed(2)+' GB';}
+async function uploadFiles(fl){
+  if(!fl||!fl.length)return;
+  const prog=document.getElementById('prog'), pbar=document.getElementById('pbar'), st=document.getElementById('ustatus');
+  prog.style.display='block';
+  for(let i=0;i<fl.length;i++){
+    const f=fl[i];
+    st.textContent=`正在上传 (${i+1}/${fl.length})：${f.name} (${fmtSz(f.size)})`;
+    await new Promise((resolve,reject)=>{
+      const xhr=new XMLHttpRequest();
+      xhr.open('POST','/api/upload?t='+encodeURIComponent(T)+'&name='+encodeURIComponent(f.name));
+      xhr.upload.onprogress=e=>{if(e.lengthComputable)pbar.style.width=((e.loaded/e.total)*100).toFixed(1)+'%';};
+      xhr.onload=()=>xhr.status===200?resolve():reject(new Error(xhr.responseText));
+      xhr.onerror=()=>reject(new Error('network error'));
+      xhr.send(f);
+    });
+  }
+  pbar.style.width='100%';
+  st.textContent=`✅ 全部 ${fl.length} 个文件已无损传到平板 ~/下载/iPhone互传/`;
+  toast(`✅ 已上传 ${fl.length} 个文件到平板`);
+  document.getElementById('files').value='';
+  loadFiles();
+}
+async function loadFiles(){
+  const ul=document.getElementById('flist');
+  const r=await fetch('/api/files?t='+encodeURIComponent(T));
+  if(!r.ok){ul.innerHTML='<li class="fmeta">鉴权失败，请重新扫码</li>';return;}
+  const items=await r.json();
+  if(!items.length){ul.innerHTML='<li class="fmeta">暂无共享文件（放入平板 ~/Downloads/iPhone互传 或 ~/Public 即可显示）</li>';return;}
+  ul.innerHTML=items.map(it=>{
+    const url='/api/download?t='+encodeURIComponent(T)+'&scope='+encodeURIComponent(it.scope)+'&name='+encodeURIComponent(it.name);
+    return `<li><div><div class="fname">[${it.scope}] ${it.name.replace(/</g,'&lt;')}</div><div class="fmeta">${fmtSz(it.size)}</div></div><a class="btn dl" href="${url}" download>下载</a></li>`;
+  }).join('');
+}
+loadFiles();
+</script>
+</body>
+</html>
+"""
+
+
+def make_handler(token: str, recv_dir: Path):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _check_auth(self, qs: dict) -> bool:
+            t = (qs.get("t") or [""])[0] or self.headers.get("X-Token", "")
+            return secrets.compare_digest(t, token)
+
+        def _send_text(self, code: int, text: str, ctype: str = "text/plain; charset=utf-8"):
+            body = text.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            if not self._check_auth(qs):
+                self._send_text(HTTPStatus.UNAUTHORIZED, "需要通过平板二维码或有效 Token 访问")
+                return
+
+            if u.path in ("/", "/index.html"):
+                self._send_text(HTTPStatus.OK, HTML_PAGE, "text/html; charset=utf-8")
+            elif u.path == "/api/clip":
+                self._send_text(HTTPStatus.OK, read_clipboard())
+            elif u.path == "/api/files":
+                self._send_text(HTTPStatus.OK, json.dumps(list_shared_files(recv_dir), ensure_ascii=False), "application/json; charset=utf-8")
+            elif u.path == "/api/download":
+                scope = (qs.get("scope") or ["互传"])[0]
+                name = safe_filename((qs.get("name") or [""])[0])
+                root = recv_dir if scope == "互传" else PUB_DIR
+                fp = (root / name).resolve()
+                if not fp.is_file() or root.resolve() not in fp.parents:
+                    self._send_text(HTTPStatus.NOT_FOUND, "File not found")
+                    return
+                ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(fp.stat().st_size))
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(fp.name)}")
+                self.end_headers()
+                with fp.open("rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            else:
+                self._send_text(HTTPStatus.NOT_FOUND, "Not found")
+
+        def do_POST(self):
+            u = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            if not self._check_auth(qs):
+                self._send_text(HTTPStatus.UNAUTHORIZED, "Unauthorized")
+                return
+            clen = int(self.headers.get("Content-Length", "0") or 0)
+
+            if u.path == "/api/clip":
+                raw = self.rfile.read(min(clen, 1024 * 1024))
+                txt = raw.decode("utf-8", errors="replace")
+                write_clipboard(txt)
+                preview = txt.strip().replace("\n", " ")[:60]
+                notify("收到来自 iPhone 的剪贴板", preview or "(已同步)")
+                self._send_text(HTTPStatus.OK, "OK")
+            elif u.path == "/api/open":
+                raw = self.rfile.read(min(clen, 8192)).decode("utf-8", errors="replace").strip()
+                m = re.search(r"https?://\S+", raw)
+                if not m:
+                    self._send_text(HTTPStatus.BAD_REQUEST, "Invalid URL")
+                    return
+                url = m.group(0)
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=get_env_wayland())
+                notify("已在平板打开 iPhone 推送链接", url[:70])
+                self._send_text(HTTPStatus.OK, "OK")
+            elif u.path == "/api/upload":
+                recv_dir.mkdir(parents=True, exist_ok=True)
+                fname = safe_filename((qs.get("name") or [""])[0] or self.headers.get("X-Filename", ""))
+                dest = unique_path(recv_dir, fname)
+                rem = clen
+                with dest.open("wb") as f:
+                    while rem > 0:
+                        chunk = self.rfile.read(min(rem, 512 * 1024))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        rem -= len(chunk)
+                notify("收到来自 iPhone 的文件", f"已保存：{dest.name} (~/下载/iPhone互传)")
+                self._send_text(HTTPStatus.OK, json.dumps({"saved": dest.name, "path": str(dest)}, ensure_ascii=False), "application/json")
+            else:
+                self._send_text(HTTPStatus.NOT_FOUND, "Not found")
+
+    return Handler
+
+
+def pid_alive() -> int:
+    if not PID_FILE.is_file():
+        return 0
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return 0
+
+
+def get_status() -> dict:
+    cfg = load_cfg()
+    pid = pid_alive()
+    ips = get_lan_ips()
+    host = ips["ap"] or ips["wifi"] or ips["tailscale"] or f"{socket.gethostname()}.local"
+    port = int(cfg["port"])
+    tok = cfg["token"]
+    return {
+        "running": pid > 0,
+        "pid": pid,
+        "port": port,
+        "token": tok,
+        "recv_dir": cfg["recv_dir"],
+        "url": f"http://{host}:{port}/?t={tok}",
+        "mdns_url": f"http://{socket.gethostname()}.local:{port}/?t={tok}",
+        "tailscale_url": f"http://{ips['tailscale']}:{port}/?t={tok}" if ips["tailscale"] else "",
+        "ips": ips,
+    }
+
+
+def serve_forever():
+    cfg = load_cfg()
+    recv_dir = Path(cfg["recv_dir"])
+    recv_dir.mkdir(parents=True, exist_ok=True)
+    ThreadingHTTPServer.allow_reuse_address = True
+    srv = ThreadingHTTPServer(("0.0.0.0", int(cfg["port"])), make_handler(cfg["token"], recv_dir))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    srv.serve_forever()
+
+
+def start_daemon():
+    if pid_alive():
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return
+    log_fp = LOG_FILE.open("w")
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_serve"],
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(0.35)
+    if proc.poll() is not None:
+        log_fp.close()
+        err = LOG_FILE.read_text()[-300:] if LOG_FILE.is_file() else "failed to start"
+        print(f"ERROR: 启动失败: {err}", file=sys.stderr)
+        sys.exit(1)
+    PID_FILE.write_text(f"{proc.pid}\n")
+    st = get_status()
+    notify("iPhone 隔空快传与剪贴板已开启", f"用 iPhone 扫码或打开 {st['url']}")
+    print(json.dumps(st, ensure_ascii=False))
+
+
+def stop_daemon():
+    pid = pid_alive()
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(15):
+            if not pid_alive():
+                break
+            time.sleep(0.1)
+        if pid_alive():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    PID_FILE.unlink(missing_ok=True)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "_serve":
+        serve_forever()
+    elif cmd in ("on", "start"):
+        start_daemon()
+    elif cmd in ("off", "stop"):
+        stop_daemon()
+    elif cmd == "toggle":
+        stop_daemon() if pid_alive() else start_daemon()
+    elif cmd == "rotate-token":
+        cfg = load_cfg()
+        cfg["token"] = "".join(secrets.choice("23456789abcdefghjkmnpqrstuvwxyz") for _ in range(8))
+        save_cfg(cfg)
+        if pid_alive():
+            stop_daemon()
+            start_daemon()
+        else:
+            print(json.dumps(get_status(), ensure_ascii=False))
+    else:
+        print(json.dumps(get_status(), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

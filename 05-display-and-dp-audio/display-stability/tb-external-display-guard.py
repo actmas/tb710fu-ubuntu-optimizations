@@ -9,15 +9,30 @@ or both screens black.
 This daemon watches org.gnome.Mutter.DisplayConfig.MonitorsChanged and:
 1. When any external monitor is connected (even if DSI-1 or both screens failed
    to light up): ensures BOTH DSI-1 (at safe max <=120Hz) and the external
-   monitor (at its highest supported refresh rate, with automatic fallback) are
+   monitor (with optional conservative dock-HDMI timings via TB_EDG_DOCK_MONITOR) are
    enabled in an extended dual-screen layout.
 2. When no external monitor is connected: ensures DSI-1 is active at its
-   highest supported refresh rate (144Hz).
+   hotplug-safe refresh rate (120Hz).
 """
 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+
+def hbr3_profile():
+    node = Path("/sys/firmware/devicetree/base/soc@0/display-subsystem@ae00000/displayport-controller@af54000/ports/port@1/endpoint/link-frequencies")
+    try:
+        return int.from_bytes(node.read_bytes()[-8:], "big") == 8100000000
+    except OSError:
+        return False
+
+HBR3_PROFILE = hbr3_profile()
+try:
+    AUTO_PROFILE = "tb710fu-auto-initrd.cpio.gz" in Path("/proc/cmdline").read_text()
+except OSError:
+    AUTO_PROFILE = False
+
 import os
 import signal
 import subprocess
@@ -36,8 +51,23 @@ except ImportError:
 
 INTERNAL_CONNECTOR = os.environ.get("TB_EDG_CONNECTOR", "DSI-1")
 MAX_DUAL_RATE_HZ = float(os.environ.get("TB_EDG_MAX_DUAL_RATE", "125.0"))
+SINGLE_RATE_CFG = Path.home() / ".config/tb710fu-display-rate.json"
 DEBOUNCE_MS = int(os.environ.get("TB_EDG_DEBOUNCE_MS", "150"))
 SINGLE_RESTORE_DELAY_MS = int(os.environ.get("TB_EDG_SINGLE_DELAY_MS", "3000"))
+
+
+def _single_screen_max_hz() -> float:
+    """Return user's preferred single-screen refresh cap (144/120/60 Hz); dual-screen always uses MAX_DUAL_RATE_HZ."""
+    try:
+        import json
+        mode = str(json.loads(SINGLE_RATE_CFG.read_text()).get("mode", "120"))
+        if mode == "144":
+            return 145.0
+        if mode == "60":
+            return 61.0
+    except Exception:
+        pass
+    return MAX_DUAL_RATE_HZ
 
 DISP_DEST = "org.gnome.Mutter.DisplayConfig"
 DISP_PATH = "/org/gnome/Mutter/DisplayConfig"
@@ -133,6 +163,7 @@ def analyze_state(state: tuple) -> dict:
     dsi_active = INTERNAL_CONNECTOR in active_conns and INTERNAL_CONNECTOR in current_modes
     external_active = any(c in active_conns and c in current_modes for c in external_connected)
     return {
+        "monitor_specs": {a[0]: tuple(a) for a, _, _ in monitors},
         "serial": serial,
         "logical": logical,
         "logical_by_conn": logical_by_conn,
@@ -179,13 +210,14 @@ def build_candidate_plans(info: dict, failed_modes: set[tuple[str, str]]) -> lis
 
     apply_props = _apply_props(info)
 
-    # Case 1: Single screen (only DSI-1 connected) -> ensure DSI-1 is active at max Hz (144Hz).
+    # Case 1: Single screen (only DSI-1 connected) -> ensure DSI-1 is active at user's preferred rate (144/120/60Hz).
     if not info["external_connected"]:
         if not info["dsi_connected"]:
             return []
         dsi_cur = info["current_modes"].get(INTERNAL_CONNECTOR)
+        single_cap = _single_screen_max_hz()
         dsi_ranked = [
-            m for m in ranked_modes_for_res(info["all_modes"][INTERNAL_CONNECTOR], dsi_cur)
+            m for m in ranked_modes_for_res(info["all_modes"][INTERNAL_CONNECTOR], dsi_cur, single_cap)
             if (INTERNAL_CONNECTOR, m[0]) not in failed_modes
         ]
         if not dsi_ranked:
@@ -211,12 +243,34 @@ def build_candidate_plans(info: dict, failed_modes: set[tuple[str, str]]) -> lis
     ext_ranked_map: dict[str, list[tuple]] = {}
     for ec in ext_conns:
         cur = info["current_modes"].get(ec)
+        specs = info["monitor_specs"]
+        dock_mon = os.environ.get("TB_EDG_DOCK_MONITOR", "").strip()
+        is_dock_target = bool(dock_mon) and (":".join(specs[ec][1:3]) == dock_mon or specs[ec][2] == dock_mon)
+        direct = is_dock_target and any(m[0] == "2560x1440@170.002" for m in info["all_modes"][ec])
+        if is_dock_target:
+            if direct and (AUTO_PROFILE or not HBR3_PROFILE):
+                cap = 170.5
+                order = ("2560x1440@170.002", "2560x1440@119.998", "2560x1440@59.951", "1920x1080@60.000")
+            elif HBR3_PROFILE:
+                cap = 120.1
+                order = ("2560x1440@119.998", "2560x1440@59.951", "1920x1080@60.000")
+            else:
+                cap = 60.1
+                order = ("2560x1440@59.951", "1920x1080@60.000")
+        else:
+            cap = None
+            order = ()
         ranked = [
-            m for m in ranked_modes_for_res(info["all_modes"][ec], cur)
+            m for m in ranked_modes_for_res(info["all_modes"][ec], cur, cap)
             if (ec, m[0]) not in failed_modes
         ]
+        if is_dock_target:
+            choices = [m for name in order for m in info["all_modes"][ec]
+                       if m[0] == name and (ec, name) not in failed_modes]
+            if choices:
+                ranked = choices
         if not ranked:
-            ranked = ranked_modes_for_res(info["all_modes"][ec], cur)
+            ranked = ranked_modes_for_res(info["all_modes"][ec], cur, cap)
         if ranked:
             ext_ranked_map[ec] = ranked
 
@@ -247,7 +301,7 @@ def build_candidate_plans(info: dict, failed_modes: set[tuple[str, str]]) -> lis
             chosen[INTERNAL_CONNECTOR] = dsi_mode
 
         # Preserve existing layout if all target connectors were already active.
-        preserve = all(c in info["logical_by_conn"] for c in chosen)
+        preserve = all(c in info["logical_by_conn"] and info["current_modes"].get(c, ())[1:3] == mode[1:3] for c, mode in chosen.items())
         new_logical = []
         if preserve:
             seen_primary = False
@@ -306,6 +360,32 @@ class ExternalDisplayGuard:
         self.failed_modes: set[tuple[str, str]] = set()
         self.last_topology: tuple[str, ...] = ()
         self.single_defer_id: int | None = None
+
+        self.hpd_pending = False
+        self.settle_until = 0.0
+        self.resume_at = 0.0
+        self.ignore_until = 0.0
+        self.last_restart_at = 0.0
+        self.restarting_ext = False
+
+    def _drm_event(self, fd, condition):
+        while True:
+            dev = self.monitor.poll(timeout=0)
+            if dev is None:
+                break
+            if dev.action != "change" or dev.sys_name not in ("card0", "card0-DP-1"):
+                continue
+            if dev.get("CONNECTOR") and dev.get("CONNECTOR") != self.dp_id:
+                continue
+            now = time.monotonic()
+            log.info("DRM change %s hotplug=%s connector=%s", dev.sys_name, dev.get("HOTPLUG"), dev.get("CONNECTOR"))
+            if now < self.ignore_until:
+                log.info("Ignoring post-modeset DRM event during settle window")
+                continue
+            self.hpd_pending = True
+            self.settle_until = now + 1.0
+            self._schedule()
+        return True
 
     def _cancel_single_defer(self) -> None:
         if self.single_defer_id is not None:
@@ -397,15 +477,69 @@ class ExternalDisplayGuard:
 
         info = analyze_state(state)
         topo = tuple(sorted(info["connected_conns"]))
+        previous = self.last_topology
         if topo != self.last_topology:
             self.failed_modes.clear()
             self.last_topology = topo
 
-        # If external just disconnected while DSI-1 is already lit, wait 3s
-        # before switching DSI-1 to 144Hz to avoid HPD bounce double-modeset.
+        # If we just finished the 2s external off-period, re-enable directly
+        # without re-entering the restart branch, and ignore post-training HPD.
+        now = time.monotonic()
+        if self.restarting_ext:
+            if now < self.resume_at:
+                self._schedule()
+                return False
+            self.restarting_ext = False
+            self.hpd_pending = False
+            self.ignore_until = now + 4.5
+            return self._apply_for_state(info)
+
+        # A dock can keep EDID and the desktop topology unchanged across HDMI HPD.
+        # Only restart Dock HDMI (not fresh Direct DP plugs) and enforce cooldown
+        # + post-enable ignore window so link training never causes a restart loop.
+        restart = self.hpd_pending or previous == (INTERNAL_CONNECTOR,)
+        self.hpd_pending = False
+        is_direct_dp = (
+            "DP-1" in info["all_modes"]
+            and any(m[0] == "2560x1440@170.002" for m in info["all_modes"]["DP-1"])
+        )
+        dock_mon = os.environ.get("TB_EDG_DOCK_MONITOR", "").strip()
+        need_dock_restart = (
+            bool(dock_mon)
+            and restart
+            and not is_direct_dp
+            and (now - self.last_restart_at) >= 8.0
+            and topo == ("DP-1", INTERNAL_CONNECTOR)
+            and (":".join(info["monitor_specs"]["DP-1"][1:3]) == dock_mon or info["monitor_specs"]["DP-1"][2] == dock_mon)
+            and info["dsi_active"] and info["external_active"]
+            and any(m[0] == "2560x1440@59.951" for m in info["all_modes"]["DP-1"])
+        )
+        if need_dock_restart:
+            x, y, scale, rot, _ = info["logical_by_conn"][INTERNAL_CONNECTOR]
+            panel = info["current_modes"][INTERNAL_CONNECTOR][0]
+            layout = [(0, 0, scale, rot, True, [(INTERNAL_CONNECTOR, panel, {})])]
+            try:
+                self.bus.call_sync(DISP_DEST, DISP_PATH, DISP_IFACE, "ApplyMonitorsConfig",
+                    GLib.Variant(APPLY_SIGNATURE, (info["serial"], 1, layout, _apply_props(info))),
+                    None, Gio.DBusCallFlags.NONE, 3000, None)
+                log.info("Dock monitor reconnected, restarting external output in 2.2 seconds")
+                self.restarting_ext = True
+                self.last_restart_at = now
+                self.resume_at = now + 2.2
+                self.ignore_until = self.resume_at + 4.5
+                self._schedule()
+                return False
+            except GLib.Error as exc:
+                log.warning("External restart failed: %s", exc.message)
+        # If single-screen was ALREADY active with a valid native mode (e.g. user chose 144Hz/60Hz
+        # or tb710fu-adaptive-refresh dropped to 60Hz on battery idle), do not fight it.
+        # Only defer-restore when transitioning back from an external display disconnect.
         if not info["external_connected"] and info["dsi_active"]:
             dsi_cur = info["current_modes"].get(INTERNAL_CONNECTOR)
-            dsi_ranked = ranked_modes_for_res(info["all_modes"].get(INTERNAL_CONNECTOR, []), dsi_cur)
+            if previous == (INTERNAL_CONNECTOR,) and dsi_cur and (int(dsi_cur[1]), int(dsi_cur[2])) == (3200, 2000):
+                self._cancel_single_defer()
+                return False
+            dsi_ranked = ranked_modes_for_res(info["all_modes"].get(INTERNAL_CONNECTOR, []), dsi_cur, _single_screen_max_hz())
             if dsi_ranked and dsi_cur and dsi_cur[0] != dsi_ranked[0][0]:
                 if self.single_defer_id is None:
                     self.single_defer_id = GLib.timeout_add(
@@ -480,7 +614,8 @@ class ExternalDisplayGuard:
     def _schedule(self, *_args) -> None:
         if self.pending_id is not None:
             GLib.source_remove(self.pending_id)
-        self.pending_id = GLib.timeout_add(DEBOUNCE_MS, self.evaluate)
+        delay = max(DEBOUNCE_MS, int(1000 * (max(self.resume_at, self.settle_until) - time.monotonic())))
+        self.pending_id = GLib.timeout_add(delay, self.evaluate)
 
     def stop(self, *_args) -> bool:
         self._cancel_single_defer()
@@ -494,6 +629,17 @@ class ExternalDisplayGuard:
         return False
 
     def run(self) -> None:
+        try:
+            import pyudev
+            with open("/sys/class/drm/card0-DP-1/connector_id") as f:
+                self.dp_id = f.read().strip()
+            self.monitor = pyudev.Monitor.from_netlink(pyudev.Context(), source="kernel")
+            self.monitor.filter_by("drm")
+            self.monitor.start()
+            GLib.io_add_watch(self.monitor.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._drm_event)
+            log.info("Watching DRM kernel events for DP-1, id=%s", self.dp_id)
+        except (ImportError, OSError) as exc:
+            log.warning("Using desktop events only: %s", exc)
         self.sub_id = self.bus.signal_subscribe(
             DISP_DEST,
             DISP_IFACE,
@@ -511,8 +657,14 @@ class ExternalDisplayGuard:
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.stop)
 
         self.pending_id = GLib.timeout_add(500, self.evaluate)
-        log.info("External display guard listening (%s max %.1fHz when dual, auto max-Hz on external & single)",
-                 INTERNAL_CONNECTOR, MAX_DUAL_RATE_HZ)
+        log.info(
+            "External display guard listening (%s max %.1fHz when dual, auto=%s, dock=%dHz, direct=%dHz, single=120Hz)",
+            INTERNAL_CONNECTOR,
+            MAX_DUAL_RATE_HZ,
+            AUTO_PROFILE,
+            120 if HBR3_PROFILE else 60,
+            170 if (AUTO_PROFILE or not HBR3_PROFILE) else 120,
+        )
         self.loop.run()
 
 

@@ -1,0 +1,2 @@
+# Allow active desktop user to adjust external DP/HDMI monitor brightness via ddcutil
+KERNEL=="i2c-[0-9]*", SUBSYSTEM=="i2c-dev", TAG+="uaccess"

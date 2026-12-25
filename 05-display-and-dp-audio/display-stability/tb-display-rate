@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 15: Display Refresh Rate (144Hz / 120Hz / 60Hz) & Mutter HiDPI Scaling Controller.
+
+Safety:
+- Enforces SM8650 dual-display red line: refuses 144Hz while external DP/HDMI is connected
+  (144Hz consumes 4 DPU Layer Mixers, leaving insufficient mixers for dual-screen output).
+- Applies temporary modeset (method=1) so monitors.xml stays at cold-boot-safe 120Hz.
+- Coordinates cleanly with tb-external-display-guard.py and tb710fu-adaptive-refresh.py via
+  ~/.config/tb710fu-display-rate.json.
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+CONNECTOR = "DSI-1"
+CFG_PATH = Path.home() / ".config/tb710fu-display-rate.json"
+DISP_DEST = "org.gnome.Mutter.DisplayConfig"
+DISP_PATH = "/org/gnome/Mutter/DisplayConfig"
+DISP_IFACE = "org.gnome.Mutter.DisplayConfig"
+APPLY_SIG = "(uua(iiduba(ssa{sv}))a{sv})"
+VALID_MODES = {
+    "144": "3200x2000@144.000",
+    "120": "3200x2000@120.000",
+    "60": "3200x2000@60.000",
+}
+SCALING_FEATURES = ["scale-monitor-framebuffer", "xwayland-native-scaling"]
+
+
+def _unwrap(val):
+    return val.unpack() if isinstance(val, GLib.Variant) else val
+
+
+def external_dp_connected() -> bool:
+    for p in Path("/sys/class/drm").glob("card*-DP-*"):
+        try:
+            if (p / "status").read_text().strip() == "connected":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def load_pref() -> str:
+    try:
+        m = str(json.loads(CFG_PATH.read_text()).get("mode", "120"))
+        return m if m in VALID_MODES else "120"
+    except Exception:
+        return "120"
+
+
+def save_pref(mode: str) -> None:
+    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CFG_PATH.write_text(json.dumps({"mode": mode}, indent=2) + "\n")
+
+
+def get_mutter_features() -> list[str]:
+    try:
+        s = Gio.Settings.new("org.gnome.mutter")
+        return list(s.get_strv("experimental-features"))
+    except Exception:
+        return []
+
+
+def set_mutter_scaling(enable: bool) -> list[str]:
+    s = Gio.Settings.new("org.gnome.mutter")
+    cur = list(s.get_strv("experimental-features"))
+    if enable:
+        for feat in SCALING_FEATURES:
+            if feat not in cur:
+                cur.append(feat)
+    else:
+        cur = [f for f in cur if f not in SCALING_FEATURES]
+    s.set_strv("experimental-features", cur)
+    Gio.Settings.sync()
+    return cur
+
+
+def get_display_state(bus):
+    return bus.call_sync(
+        DISP_DEST, DISP_PATH, DISP_IFACE, "GetCurrentState",
+        None, None, Gio.DBusCallFlags.NONE, 3000, None,
+    ).unpack()
+
+
+def cmd_status() -> dict:
+    feats = get_mutter_features()
+    ext = external_dp_connected()
+    pref = load_pref()
+    cur_mode = ""
+    cur_hz = 120
+    avail_hz = []
+    scale = 2.0
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        _serial, monitors, logical, _props = get_display_state(bus)
+        for mon_spec, modes, _mprops in monitors:
+            if mon_spec[0] != CONNECTOR:
+                continue
+            for m in modes:
+                mid, w, h, rr = m[0], int(m[1]), int(m[2]), float(m[3])
+                if (w, h) == (3200, 2000):
+                    r_int = int(round(rr))
+                    if r_int not in avail_hz:
+                        avail_hz.append(r_int)
+                if _unwrap(m[-1].get("is-current")):
+                    cur_mode = mid
+                    cur_hz = int(round(rr))
+        for _x, _y, sc, _tr, _pr, lm_mons, _lm_props in logical:
+            for spec in lm_mons:
+                if spec[0] == CONNECTOR:
+                    scale = round(float(sc), 3)
+    except Exception:
+        pass
+    avail_hz.sort(reverse=True)
+    return {
+        "current_mode": cur_mode or f"3200x2000@{cur_hz}.000",
+        "current_hz": cur_hz,
+        "preferred_hz": int(pref),
+        "available_hz": avail_hz or [144, 120, 60],
+        "external_dp_connected": ext,
+        "scale": scale,
+        "fractional_scaling": "scale-monitor-framebuffer" in feats,
+        "xwayland_native_scaling": "xwayland-native-scaling" in feats,
+        "experimental_features": feats,
+    }
+
+
+def cmd_set_rate(rate_key: str) -> None:
+    if rate_key not in VALID_MODES:
+        print(f"ERROR: 不支持的刷新率 {rate_key}（支持 144|120|60）", file=sys.stderr)
+        sys.exit(2)
+    if rate_key == "144" and external_dp_connected():
+        print("ERROR: 当前已连接外接 DP/HDMI 显示器，SM8650 双屏硬件限制内屏最高 120Hz（拔掉外接屏后可切 144Hz）", file=sys.stderr)
+        sys.exit(1)
+
+    target_mode = VALID_MODES[rate_key]
+    save_pref(rate_key)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    serial, monitors, logical, props = get_display_state(bus)
+
+    conn_modes = {}
+    mon_props_map = {}
+    leased_specs = []
+    for mon_spec, modes, mprops in monitors:
+        conn = mon_spec[0]
+        if _unwrap(mprops.get("is-for-lease")):
+            leased_specs.append(tuple(mon_spec))
+            continue
+        cur_m = None
+        avail = set()
+        for m in modes:
+            avail.add(m[0])
+            if _unwrap(m[-1].get("is-current")):
+                cur_m = m[0]
+        conn_modes[conn] = (cur_m, avail)
+        mon_props_map[conn] = mprops
+
+    if CONNECTOR not in conn_modes or target_mode not in conn_modes[CONNECTOR][1]:
+        print(f"ERROR: 面板当前不可用模式 {target_mode}", file=sys.stderr)
+        sys.exit(1)
+
+    if conn_modes[CONNECTOR][0] == target_mode:
+        print(json.dumps(cmd_status(), ensure_ascii=False))
+        return
+
+    def out_settings(conn: str) -> dict:
+        mp = mon_props_map.get(conn, {})
+        st = {}
+        for rk, wk, sig in (
+            ("is-underscanning", "underscanning", "b"),
+            ("color-mode", "color-mode", "u"),
+            ("rgb-range", "rgb-range", "u"),
+        ):
+            if rk in mp:
+                st[wk] = GLib.Variant(sig, _unwrap(mp[rk]))
+        return st
+
+    new_logical = []
+    for x, y, scale, transform, primary, lm_mons, _lm_props in logical:
+        outputs = []
+        for spec in lm_mons:
+            c = spec[0]
+            m_use = target_mode if c == CONNECTOR else conn_modes.get(c, (None, set()))[0]
+            if not m_use:
+                print(f"ERROR: 缺少 {c} 当前显示模式", file=sys.stderr)
+                sys.exit(1)
+            outputs.append((c, m_use, out_settings(c)))
+        new_logical.append((int(x), int(y), float(scale), int(transform), bool(primary), outputs))
+
+    apply_props = {}
+    if "layout-mode" in props:
+        apply_props["layout-mode"] = GLib.Variant("u", int(_unwrap(props["layout-mode"])))
+    if leased_specs:
+        apply_props["monitors-for-lease"] = GLib.Variant("a(ssss)", leased_specs)
+
+    bus.call_sync(
+        DISP_DEST, DISP_PATH, DISP_IFACE, "ApplyMonitorsConfig",
+        GLib.Variant(APPLY_SIG, (serial, 1, new_logical, apply_props)),
+        None, Gio.DBusCallFlags.NONE, 3000, None,
+    )
+    print(json.dumps(cmd_status(), ensure_ascii=False))
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    if cmd == "status":
+        print(json.dumps(cmd_status(), ensure_ascii=False))
+        return 0
+    if cmd == "set" and len(args) >= 2:
+        cmd_set_rate(args[1])
+        return 0
+    if cmd == "scaling" and len(args) >= 2:
+        want = args[1].lower() in ("on", "1", "true", "enable")
+        set_mutter_scaling(want)
+        print(json.dumps(cmd_status(), ensure_ascii=False))
+        return 0
+    print("Usage: tb-display-rate [status | set <144|120|60> | scaling <on|off>]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

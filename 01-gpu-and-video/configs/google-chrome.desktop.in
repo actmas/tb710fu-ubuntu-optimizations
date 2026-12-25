@@ -5,7 +5,7 @@ GenericName=Web Browser
 GenericName[zh_CN]=网页浏览器
 Comment=Access the Internet
 Comment[zh_CN]=访问互联网
-Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks %U
+Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiVideoEncoder,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks %U
 StartupNotify=true
 StartupWMClass=google-chrome
 Terminal=false
@@ -18,9 +18,9 @@ Actions=new-window;new-private-window;
 [Desktop Action new-window]
 Name=New Window
 Name[zh_CN]=新建窗口
-Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks
+Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiVideoEncoder,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks
 
 [Desktop Action new-private-window]
 Name=New Incognito Window
 Name[zh_CN]=新建隐身窗口
-Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks --incognito
+Exec=__USER_HOME__/.local/bin/tb710fu-mesa-run --chrome /usr/bin/google-chrome-stable --ozone-platform=wayland --ui-disable-partial-swap --touch-events=enabled --enable-wayland-ime --wayland-text-input-version=3 --disable-quic --ignore-gpu-blocklist --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiVideoEncoder,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks --incognito

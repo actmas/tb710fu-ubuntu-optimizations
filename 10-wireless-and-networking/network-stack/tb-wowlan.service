@@ -1,0 +1,12 @@
+[Unit]
+Description=TB710FU WCN7850 Hardware Wake-on-WLAN (Magic Packet)
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/tb-wowlan on
+ExecStop=/usr/local/sbin/tb-wowlan off
+
+[Install]
+WantedBy=multi-user.target

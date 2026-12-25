@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TB710FU USB-C 便携副屏使用指南</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:780px;margin:32px auto;padding:0 18px;line-height:1.65;color:#1d1d1f;background:#f5f5f7}
+.card{background:#fff;border-radius:16px;padding:20px 24px;margin:16px 0;box-shadow:0 2px 10px rgba(0,0,0,.05)}
+h1{font-size:24px;margin-bottom:4px}
+h2{font-size:18px;margin-top:0;color:#0066cc}
+code{background:#eef1f6;padding:2px 7px;border-radius:6px;font-family:Consolas,monospace}
+.badge{display:inline-block;background:#e8f4ff;color:#0066cc;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600}
+</style>
+</head>
+<body>
+<h1>🖥️ TB710FU USB-C 3.2K 便携副屏使用指南</h1>
+<p><span class="badge">5 Gbps USB-C 无网关直连</span> <span class="badge">不抢电脑网络</span> <span class="badge">平板固定地址 10.42.44.1</span></p>
+
+<div class="card">
+  <h2>1. Windows 10 / 11 电脑（推荐 · 离线内置虚拟扩展屏 3200×2000 @ 120Hz）</h2>
+  <ol>
+    <li>打开本驱动盘里的 <code>Windows</code> 文件夹，双击 <b><code>Start_USB_Display.bat</code></b>（首次使用请从 <a href="https://github.com/ClassicOldSong/Apollo/releases">Apollo 官方 Releases</a> 下载安装包，也可放入驱动盘 <code>Windows/</code> 目录供离线使用）。</li>
+    <li>安装完成后，在平板打开「USB 便携副屏」→ 点击 <b>「启动 Moonlight」</b>，即可自动发现本电脑 <code>10.42.44.10</code>。</li>
+    <li>首次连接在电脑打开 <code>https://localhost:47990</code> 输入 4 位配对码，在 Apollo 应用列表勾选「<b>Always use Virtual Display</b>」：连上平板自动生成一块 <b>3200×2000 @ 120Hz 扩展副屏</b>，拔线自动销毁！</li>
+  </ol>
+</div>
+
+<div class="card">
+  <h2>2. macOS 电脑（零安装软件原生扩展屏）</h2>
+  <ol>
+    <li>在平板打开 <b>AirPlay 2 投屏接收 (TB710FU-3.2K)</b>。</li>
+    <li>在 Mac 顶部菜单栏点击「控制中心 → 屏幕镜像 → <b>TB710FU-3.2K</b> → <b>用作单独显示器</b>」，直接走本 USB-C 直连通道扩展副屏，无需装任何软件！</li>
+    <li>如需 120Hz 高刷与触控反控，也可运行 <code>macOS/Mac_USB_Display_Guide.command</code>。</li>
+  </ol>
+</div>
+
+<div class="card">
+  <h2>3. Linux 电脑</h2>
+  <p>运行 <code>Linux/start_usb_display_linux.sh</code> 启动 Sunshine，平板端 Moonlight 直连 <code>10.42.44.10</code> 即可。</p>
+</div>
+</body>
+</html>

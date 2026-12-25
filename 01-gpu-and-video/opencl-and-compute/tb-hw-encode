@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# TB710FU Qualcomm Iris VPU Hardware Video Encoder CLI (H.264 / HEVC via VA-API)
+set -euo pipefail
+
+VA_DEV="/dev/dri/renderD128"
+
+usage() {
+    cat <<'EOF'
+TB710FU Qualcomm Iris 硬件视频编码工具 (H.264 / HEVC VA-API)
+用法:
+  tb-hw-encode test                                  # 1080p60 H.264 + HEVC 硬件编码自检
+  tb-hw-encode transcode <输入> <输出> [h264|hevc] [码率如 12M]
+  tb-hw-encode stream-cam <输出.mp4> [时长秒, 默认10]  # libcamera 摄像头硬件编码录制
+EOF
+}
+
+cmd="${1:-help}"
+case "$cmd" in
+    test)
+        echo "==> 测试 GStreamer Iris H.264 1080p60 硬件编码 (vah264enc) ..."
+        gst-launch-1.0 -q videotestsrc num-buffers=60 ! \
+            "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1" ! \
+            vah264enc ! h264parse ! fakesink && echo "  [PASS] GStreamer vah264enc 1080p60"
+        echo "==> 测试 FFmpeg Iris H.264 1080p60 硬件编码 (h264_vaapi) ..."
+        ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=2 \
+            -vaapi_device "$VA_DEV" -vf 'format=nv12,hwupload' -c:v h264_vaapi -b:v 10M -f null - \
+            && echo "  [PASS] FFmpeg h264_vaapi 1080p60"
+        echo "==> 测试 FFmpeg Iris HEVC 1080p60 硬件编码 (hevc_vaapi) ..."
+        ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=2 \
+            -vaapi_device "$VA_DEV" -vf 'format=nv12,hwupload' -c:v hevc_vaapi -b:v 8M -f null - \
+            && echo "  [PASS] FFmpeg hevc_vaapi 1080p60"
+        ;;
+    transcode)
+        IN="${2:-}"
+        OUT="${3:-}"
+        CODEC="${4:-hevc}"
+        BITRATE="${5:-12M}"
+        [[ -n "$IN" && -n "$OUT" ]] || { usage; exit 2; }
+        VENC="hevc_vaapi"
+        [[ "$CODEC" == "h264" ]] && VENC="h264_vaapi"
+        echo "==> Iris VPU 硬件转码: ${IN} -> ${OUT} (${VENC} @ ${BITRATE})"
+        exec ffmpeg -hide_banner -hwaccel vaapi -hwaccel_device "$VA_DEV" -hwaccel_output_format vaapi \
+            -i "$IN" -vf 'scale_vaapi=format=nv12' -c:v "$VENC" -b:v "$BITRATE" -c:a copy "$OUT"
+        ;;
+    stream-cam)
+        OUT="${2:-/tmp/tb710fu-cam.mp4}"
+        DUR="${3:-10}"
+        FRAMES=$((DUR * 30))
+        echo "==> libcamera + Iris VPU 硬件编码录制 ${DUR}s -> ${OUT}"
+        exec gst-launch-1.0 -e libcamerasrc num-buffers="$FRAMES" ! \
+            "video/x-raw,width=1280,height=720,framerate=30/1,format=NV12" ! \
+            vah264enc bitrate=6000 ! h264parse ! mp4mux ! filesink location="$OUT"
+        ;;
+    *)
+        usage
+        ;;
+esac

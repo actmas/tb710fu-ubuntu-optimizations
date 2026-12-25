@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# TB710FU Wave 8: Composite USB-C Portable Display Backend
+#   Exposes BOTH on a single USB-C cable simultaneously:
+#     1. 5 Gbps USB 3.2 CDC-NCM network (10.42.44.1 <-> 10.42.44.10, NO default gateway / NO DNS!)
+#        -> Never hijacks host PC's Wi-Fi/Ethernet; bypasses host VPN/TUN cleanly.
+#     2. Read-only FAT32 virtual USB driver disk ("TB710FU_DSP") containing offline Apollo installer
+#        + Windows/macOS/Linux launch scripts so any new PC pops up the driver drive instantly!
+set -euo pipefail
+
+STATE_DIR="/run/tb-usb-display"
+LOCK_FILE="${STATE_DIR}/lock"
+PID_FILE="${STATE_DIR}/dnsmasq.pid"
+LEASE_FILE="${STATE_DIR}/dnsmasq.leases"
+DNSMASQ_UNIT="tb-usb-display-dnsmasq.service"
+
+STORAGE_ROOT="/srv/TB710FU-Display"
+DRIVE_FILES="${STORAGE_ROOT}/drive_files"
+DRIVE_IMG="${STORAGE_ROOT}/tb710fu-display-tools.img"
+
+GADGET_DIR="/sys/kernel/config/usb_gadget/g_display"
+USB_ROLE_FILE="/sys/class/usb_role/a600000.usb-role-switch/role"
+
+DISP_IP="10.42.44.1"
+DISP_CIDR="10.42.44.1/24"
+DISP_SUBNET="10.42.44.0/24"
+RULE_PREF_DST=4510
+RULE_PREF_LOC=4511
+NFT_TABLE="tb_usb_display"
+
+require_root() {
+    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+        echo "ERROR: 需要 sudo 权限" >&2
+        exit 1
+    fi
+}
+
+acquire_lock() {
+    mkdir -p "$STATE_DIR"
+    exec 9>"$LOCK_FILE"
+    flock -w 15 9 || { echo "ERROR: 另一项 USB 操作正在进行" >&2; exit 1; }
+}
+
+rebuild_drive_image() {
+    require_root
+    mkdir -p "$DRIVE_FILES" "$STORAGE_ROOT"
+    local size_mb
+    size_mb="$(du -sm "$DRIVE_FILES" | awk '{print $1}')"
+    # Add generous 32 MB headroom for FAT32 structures and future drops (min 64 MB)
+    local target_mb=$(( size_mb + 32 ))
+    (( target_mb < 64 )) && target_mb=64
+
+    local tmp_img="${DRIVE_IMG}.tmp"
+    local mnt_dir
+    mnt_dir="$(mktemp -d /run/tb-disp-mnt.XXXXXX)"
+    trap 'umount "$mnt_dir" 2>/dev/null || true; rmdir "$mnt_dir" 2>/dev/null || true; rm -f "$tmp_img"' RETURN
+
+    truncate -s "${target_mb}M" "$tmp_img"
+    mkfs.vfat -F 32 -n "TB710FU_DSP" "$tmp_img" >/dev/null
+    mount -o loop,utf8=1 "$tmp_img" "$mnt_dir"
+    cp -r "${DRIVE_FILES}/." "$mnt_dir/" 2>/dev/null || true
+    sync
+    umount "$mnt_dir"
+    rmdir "$mnt_dir"
+    chmod 0644 "$tmp_img"
+    mv -f "$tmp_img" "$DRIVE_IMG"
+    trap - RETURN
+    echo "Built virtual driver drive: ${DRIVE_IMG} (${target_mb} MB)"
+}
+
+unbind_gadget_dir() {
+    local gdir="$1"
+    if [[ -f "${gdir}/UDC" ]]; then
+        local cur
+        cur="$(cat "${gdir}/UDC" 2>/dev/null || true)"
+        if [[ -n "$cur" ]]; then
+            printf '\n' > "${gdir}/UDC" 2>/dev/null || true
+            sleep 0.25
+        fi
+    fi
+}
+
+cleanup_display_gadget() {
+    unbind_gadget_dir "$GADGET_DIR"
+    if [[ -d "$GADGET_DIR" ]]; then
+        [[ -w "${GADGET_DIR}/functions/mass_storage.0/lun.0/file" ]] && \
+            printf '\n' > "${GADGET_DIR}/functions/mass_storage.0/lun.0/file" 2>/dev/null || true
+        rm -f "${GADGET_DIR}/os_desc/c.1" 2>/dev/null || true
+        rm -f "${GADGET_DIR}/configs/c.1/ncm.usb0" "${GADGET_DIR}/configs/c.1/mass_storage.0" 2>/dev/null || true
+        rmdir "${GADGET_DIR}/configs/c.1/strings/0x409" 2>/dev/null || true
+        rmdir "${GADGET_DIR}/configs/c.1" 2>/dev/null || true
+        rmdir "${GADGET_DIR}/functions/ncm.usb0" 2>/dev/null || true
+        rmdir "${GADGET_DIR}/functions/mass_storage.0" 2>/dev/null || true
+        rmdir "${GADGET_DIR}/strings/0x409" 2>/dev/null || true
+        rmdir "$GADGET_DIR" 2>/dev/null || true
+    fi
+}
+
+stop_display() {
+    require_root
+    acquire_lock
+    systemctl stop "$DNSMASQ_UNIT" 2>/dev/null || true
+    systemctl reset-failed "$DNSMASQ_UNIT" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    while ip rule del pref "$RULE_PREF_DST" 2>/dev/null; do :; done
+    while ip rule del pref "$RULE_PREF_LOC" 2>/dev/null; do :; done
+    ip route flush cache 2>/dev/null || true
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    ip link set usb0 down 2>/dev/null || true
+    cleanup_display_gadget
+}
+
+start_display() {
+    require_root
+    acquire_lock
+
+    # Cleanly stop competing USB gadgets via tb-usb-net.sh (`set off`) AND unbind every active UDC gadget
+    if [[ -x /usr/local/sbin/tb-usb-net.sh ]]; then
+        /usr/local/sbin/tb-usb-net.sh set off >/dev/null 2>&1 || true
+    fi
+    [[ -x /usr/local/sbin/tb-usb-av-gadget ]] && /usr/local/sbin/tb-usb-av-gadget off >/dev/null 2>&1 || true
+    [[ -x /usr/local/sbin/tb-usb-gadget-pro ]] && /usr/local/sbin/tb-usb-gadget-pro off >/dev/null 2>&1 || true
+    systemctl stop tb710fu-host.service tb-ubuntu-usb-ncm.service "$DNSMASQ_UNIT" 2>/dev/null || true
+    systemctl reset-failed "$DNSMASQ_UNIT" 2>/dev/null || true
+    for gdir in /sys/kernel/config/usb_gadget/*; do
+        [[ -d "$gdir" ]] && unbind_gadget_dir "$gdir"
+    done
+    cleanup_display_gadget
+
+    if [[ ! -s "$DRIVE_IMG" ]]; then
+        rebuild_drive_image >/dev/null
+    fi
+
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+    modprobe libcomposite 2>/dev/null || true
+
+    [[ -w "$USB_ROLE_FILE" ]] && printf 'device\n' > "$USB_ROLE_FILE" 2>/dev/null || true
+    [[ -x /usr/local/bin/tb-usbmode ]] && /usr/local/bin/tb-usbmode device >/dev/null 2>&1 || true
+
+    local udc=""
+    for _ in $(seq 1 20); do
+        udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+        [[ -n "$udc" ]] && break
+        sleep 0.25
+    done
+    if [[ -z "$udc" ]]; then
+        echo "ERROR: 未找到 USB Device Controller (UDC)" >&2
+        exit 1
+    fi
+
+    mkdir -p "${GADGET_DIR}/strings/0x409" \
+             "${GADGET_DIR}/configs/c.1/strings/0x409" \
+             "${GADGET_DIR}/functions/ncm.usb0" \
+             "${GADGET_DIR}/functions/mass_storage.0"
+
+    # Standard Composite IAD descriptors (Windows 10/11 + macOS + Linux driver-free!)
+    echo 0x1d6b > "${GADGET_DIR}/idVendor"
+    echo 0x0105 > "${GADGET_DIR}/idProduct"
+    echo 0x0300 > "${GADGET_DIR}/bcdUSB"
+    echo 0xEF   > "${GADGET_DIR}/bDeviceClass"
+    echo 0x02   > "${GADGET_DIR}/bDeviceSubClass"
+    echo 0x01   > "${GADGET_DIR}/bDeviceProtocol"
+    echo "super-speed" > "${GADGET_DIR}/max_speed" 2>/dev/null || true
+
+    echo "Lenovo" > "${GADGET_DIR}/strings/0x409/manufacturer"
+    echo "TB710FU USB Display Hub" > "${GADGET_DIR}/strings/0x409/product"
+    echo "tb710fu-display" > "${GADGET_DIR}/strings/0x409/serialnumber"
+    echo "CDC-NCM + Driver Disk" > "${GADGET_DIR}/configs/c.1/strings/0x409/configuration"
+    echo 500 > "${GADGET_DIR}/configs/c.1/MaxPower" 2>/dev/null || true
+
+    # Deterministic MACs for stable Windows/macOS USB adapter identity
+    echo "02:71:0f:44:00:01" > "${GADGET_DIR}/functions/ncm.usb0/dev_addr" 2>/dev/null || true
+    echo "02:71:0f:44:00:02" > "${GADGET_DIR}/functions/ncm.usb0/host_addr" 2>/dev/null || true
+
+    # Read-only virtual FAT32 USB driver disk
+    echo 1 > "${GADGET_DIR}/functions/mass_storage.0/stall" 2>/dev/null || true
+    echo 1 > "${GADGET_DIR}/functions/mass_storage.0/lun.0/removable"
+    echo 0 > "${GADGET_DIR}/functions/mass_storage.0/lun.0/cdrom"
+    echo 1 > "${GADGET_DIR}/functions/mass_storage.0/lun.0/ro"
+    echo "$DRIVE_IMG" > "${GADGET_DIR}/functions/mass_storage.0/lun.0/file"
+
+    ln -s "${GADGET_DIR}/functions/ncm.usb0" "${GADGET_DIR}/configs/c.1/ncm.usb0"
+    ln -s "${GADGET_DIR}/functions/mass_storage.0" "${GADGET_DIR}/configs/c.1/mass_storage.0"
+
+    echo "$udc" > "${GADGET_DIR}/UDC"
+
+    for _ in $(seq 1 30); do
+        [[ -e /sys/class/net/usb0 ]] && break
+        sleep 0.2
+    done
+    if [[ ! -e /sys/class/net/usb0 ]]; then
+        echo "ERROR: 复合设备创建 usb0 超时" >&2
+        cleanup_display_gadget
+        exit 1
+    fi
+
+    command -v nmcli >/dev/null 2>&1 && nmcli device set usb0 managed no >/dev/null 2>&1 || true
+    ip addr flush dev usb0 2>/dev/null || true
+    ip addr replace "$DISP_CIDR" dev usb0
+    ip link set usb0 up
+
+    # Keep 10.42.44.0/24 strictly local in main table (never captured by VPN/TUN policy tables)
+    while ip rule del pref "$RULE_PREF_DST" 2>/dev/null; do :; done
+    while ip rule del pref "$RULE_PREF_LOC" 2>/dev/null; do :; done
+    ip rule add pref "$RULE_PREF_DST" to "$DISP_SUBNET" lookup main
+    ip rule add pref "$RULE_PREF_LOC" from "$DISP_SUBNET" to "$DISP_SUBNET" lookup main
+    ip route flush cache 2>/dev/null || true
+
+    nft -f - <<NFT_EOF
+table inet ${NFT_TABLE}
+delete table inet ${NFT_TABLE}
+table inet ${NFT_TABLE} {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "usb0" accept
+    }
+}
+NFT_EOF
+
+    : > "$LEASE_FILE"
+    chmod 0644 "$LEASE_FILE"
+
+    # NO-GATEWAY, NO-DNS DHCP server: PC gets 10.42.44.10..50 without touching its internet!
+    systemd-run \
+        --unit="$DNSMASQ_UNIT" \
+        --collect \
+        --description="TB710FU USB Display No-Gateway DHCP Server" \
+        /usr/sbin/dnsmasq \
+        --keep-in-foreground \
+        --user=root \
+        --port=0 \
+        --pid-file="$PID_FILE" \
+        --interface=usb0 \
+        --listen-address="$DISP_IP" \
+        --bind-interfaces \
+        --except-interface=lo \
+        --dhcp-authoritative \
+        --dhcp-range=10.42.44.10,10.42.44.50,255.255.255.0,12h \
+        --dhcp-option=3 \
+        --dhcp-option=6 \
+        --dhcp-leasefile="$LEASE_FILE" \
+        --no-hosts \
+        --conf-file=/dev/null >/dev/null
+
+    for _ in $(seq 1 10); do
+        [[ -s "$PID_FILE" ]] && break
+        sleep 0.1
+    done
+    chmod 0644 "$PID_FILE" 2>/dev/null || true
+}
+
+print_status() {
+    python3 - <<'PY'
+import json, subprocess
+from pathlib import Path
+
+def rtxt(p):
+    try:
+        return Path(p).read_text().strip()
+    except OSError:
+        return ""
+
+udc = rtxt("/sys/kernel/config/usb_gadget/g_display/UDC")
+active = bool(udc)
+speed = ""
+if udc:
+    speed = rtxt(f"/sys/class/udc/{udc}/current_speed")
+carrier = rtxt("/sys/class/net/usb0/carrier") == "1" if active else False
+
+peers = []
+lease_p = Path("/run/tb-usb-display/dnsmasq.leases")
+if active and lease_p.is_file():
+    for line in lease_p.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            peers.append({"ip": parts[2], "mac": parts[1], "host": "" if parts[3] == "*" else parts[3]})
+
+if active and not peers:
+    try:
+        for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 6 and parts[5] == "usb0" and parts[0].startswith("10.42.44.") and parts[2] != "0x0":
+                peers.append({"ip": parts[0], "mac": parts[3], "host": ""})
+    except OSError:
+        pass
+
+img_p = Path("/srv/TB710FU-Display/tb710fu-display-tools.img")
+img_mb = round(img_p.stat().st_size / (1024 * 1024), 1) if img_p.is_file() else 0.0
+files = []
+df = Path("/srv/TB710FU-Display/drive_files")
+if df.is_dir():
+    for f in sorted(df.rglob("*")):
+        if f.is_file():
+            files.append(str(f.relative_to(df)))
+
+print(json.dumps({
+    "active": active,
+    "udc": udc,
+    "usb_speed": speed,
+    "carrier": carrier,
+    "tablet_ip": "10.42.44.1",
+    "peers": peers,
+    "drive_img": str(img_p),
+    "drive_img_mb": img_mb,
+    "drive_files": files,
+    "drive_files_dir": str(df),
+}, ensure_ascii=False))
+PY
+}
+
+case "${1:-status}" in
+    on|start)
+        start_display
+        print_status
+        ;;
+    off|stop)
+        stop_display
+        print_status
+        ;;
+    rebuild-img)
+        WAS_ON=0
+        [[ -n "$(cat "${GADGET_DIR}/UDC" 2>/dev/null || true)" ]] && WAS_ON=1
+        [[ "$WAS_ON" -eq 1 ]] && stop_display
+        rebuild_drive_image
+        [[ "$WAS_ON" -eq 1 ]] && start_display
+        print_status
+        ;;
+    status)
+        print_status
+        ;;
+    *)
+        echo "Usage: tb-usb-display [status | on | off | rebuild-img]" >&2
+        exit 2
+        ;;
+esac

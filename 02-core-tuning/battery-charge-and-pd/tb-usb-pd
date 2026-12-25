@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""TB710FU USB-C PD 3.0 Dual-Role Power (Reverse Charging) & Data Role Controller."""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+PORT = Path("/sys/class/typec/port0")
+PARTNER = PORT / "port0-partner"
+USB_PS = Path("/sys/class/power_supply/qcom-battmgr-usb")
+UCSI_PS = Path("/sys/class/power_supply/ucsi-source-psy-pmic_glink.ucsi.01")
+BATT_PS = Path("/sys/class/power_supply/battery")
+
+
+def rd(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def rdi(path: Path, default: int = 0) -> int:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def bracketed(raw: str) -> str:
+    m = re.search(r"\[([^\]]+)\]", raw)
+    return m.group(1) if m else raw
+
+
+def get_status() -> dict:
+    usb_v = round(rdi(USB_PS / "voltage_now") / 1_000_000.0, 2)
+    usb_i_ma = round(rdi(USB_PS / "current_now") / 1_000.0, 1)
+    usb_p = round(usb_v * usb_i_ma / 1000.0, 2)
+    batt_v = round(rdi(BATT_PS / "voltage_now") / 1_000_000.0, 3)
+    batt_i_ma = round(rdi(BATT_PS / "current_now") / 1_000.0, 1)
+    batt_p = round(batt_v * batt_i_ma / 1000.0, 2)
+    return {
+        "partner_connected": PARTNER.is_dir(),
+        "orientation": rd(PORT / "orientation", "unknown"),
+        "power_role": bracketed(rd(PORT / "power_role", "unknown")),
+        "power_role_raw": rd(PORT / "power_role", ""),
+        "data_role": bracketed(rd(PORT / "data_role", "unknown")),
+        "data_role_raw": rd(PORT / "data_role", ""),
+        "power_op_mode": rd(PORT / "power_operation_mode", "default"),
+        "pd_revision": rd(PORT / "usb_power_delivery_revision", "0.0"),
+        "usb_online": rdi(USB_PS / "online") == 1,
+        "usb_type": bracketed(rd(USB_PS / "usb_type", "Unknown")),
+        "ucsi_usb_type": bracketed(rd(UCSI_PS / "usb_type", "")),
+        "usb_voltage_v": usb_v,
+        "usb_current_ma": usb_i_ma,
+        "usb_power_w": usb_p,
+        "usb_voltage_max_v": round(rdi(USB_PS / "voltage_max") / 1_000_000.0, 2),
+        "usb_current_max_ma": round(rdi(USB_PS / "current_max") / 1_000.0, 1),
+        "batt_capacity": rdi(BATT_PS / "capacity", -1),
+        "batt_status": rd(BATT_PS / "status", "Unknown"),
+        "batt_voltage_v": batt_v,
+        "batt_current_ma": batt_i_ma,
+        "batt_power_w": batt_p,
+        "batt_temp_c": round(rdi(BATT_PS / "temp") / 10.0, 1),
+    }
+
+
+def write_role(prop: str, val: str):
+    if os.geteuid() != 0:
+        print("ERROR: 需要 root/sudo 权限切换 USB-C 角色", file=sys.stderr)
+        sys.exit(1)
+    target = PORT / prop
+    if not target.exists():
+        print(f"ERROR: {target} 不存在", file=sys.stderr)
+        sys.exit(1)
+    if not PARTNER.is_dir():
+        print("WARNING: 当前 USB-C 口未检测到已连接对端设备，角色切换可能被对端拒绝", file=sys.stderr)
+    try:
+        target.write_text(val + "\n")
+    except OSError as exc:
+        print(f"ERROR: 切换 {prop} -> {val} 失败（对端设备可能不支持 USB-PD 角色互换）: {exc}", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(0.5)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+    elif cmd in ("source", "reverse-on", "powerbank"):
+        write_role("power_role", "source")
+    elif cmd in ("sink", "reverse-off", "charge-in"):
+        write_role("power_role", "sink")
+    elif cmd == "host":
+        write_role("data_role", "host")
+    elif cmd == "device":
+        write_role("data_role", "device")
+    elif cmd == "watch":
+        try:
+            while True:
+                st = get_status()
+                line = (
+                    f"\r[USB-C PD {st['pd_revision']}] partner={'YES' if st['partner_connected'] else 'NO '} "
+                    f"pwr={st['power_role']:6s} data={st['data_role']:6s} mode={st['power_op_mode']:18s} "
+                    f"USB={st['usb_voltage_v']:4.2f}V/{st['usb_current_ma']:6.0f}mA ({st['usb_power_w']:5.2f}W {st['usb_type']}) "
+                    f"BAT={st['batt_capacity']}% {st['batt_status']} {st['batt_temp_c']}°C   "
+                )
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("")
+    else:
+        print("Usage: tb-usb-pd [status | source/reverse-on | sink/reverse-off | host | device | watch]", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

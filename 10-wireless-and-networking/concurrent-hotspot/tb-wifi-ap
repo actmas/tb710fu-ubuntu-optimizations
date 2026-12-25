@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""TB710FU Wi-Fi 6 / Wi-Fi 7 Dual-Channel Concurrent Hotspot (STA + AP) Manager.
+
+Wave 13 Hardened Edition:
+- Uses WCN7850's native `#channels <= 2` STA+AP hardware capability (5 GHz MCC or 2.4 GHz DBS)
+- Defaults to `wifi6` (5 GHz 80 MHz, WPA2/WPA3 transition) for universal phone/laptop compatibility
+- Guards against running on unpatched stock ath12k (which stalls wiphy_lock 4s per fw_stats query)
+- Guarantees atomic cleanup on any startup/runtime failure so orphaned `ap0` can never leak
+- Pure nftables isolated table `inet tb_wifi_ap` (strictly respecting Hardware Red Line #5)
+- Native host TUN/VPN policy-routing support (`inherit` live follow vs `direct` bypass)
+- Supports `status --no-clients` to prevent redundant `iw station dump` polling from GUIs
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUN_DIR = Path("/run/tb-wifi-ap")
+CFG_PATH = Path("/etc/tb710fu/wifi-ap.conf")
+HOSTAPD_CONF = RUN_DIR / "hostapd.conf"
+HOSTAPD_CTRL = RUN_DIR / "ctrl"
+HOSTAPD_PID = RUN_DIR / "hostapd.pid"
+HOSTAPD_LOG = RUN_DIR / "hostapd.log"
+DNSMASQ_PID = RUN_DIR / "dnsmasq.pid"
+DNSMASQ_LEASES = RUN_DIR / "dnsmasq.leases"
+STATE_JSON = RUN_DIR / "state.json"
+REBOOT_FLAG = Path("/run/tb710fu-ath12k-reboot-required")
+
+STA_IF = "wlp1s0"
+AP_IF = "ap0"
+AP_IP = "192.168.77.1"
+AP_CIDR = "192.168.77.1/24"
+AP_SUBNET = "192.168.77.0/24"
+NFT_TABLE = "tb_wifi_ap"
+
+DEFAULT_CFG = {
+    "ssid": "TB710FU-WiFi7",
+    "psk": "tb710fu88",
+    "mode": "wifi6",         # wifi6 (recommended) | 2g (DBS ultra-stable) | wifi7 (WPA3-SAE)
+    "route_mode": "inherit", # inherit (follow host TUN/VPN live) | direct
+    "channel": "auto",       # auto | <ch_num>
+}
+
+
+def normalize_route_mode(mode: str) -> str:
+    if mode in ("clash", "inherit", "proxy", "auto"):
+        return "inherit"
+    return "direct"
+
+
+def run(cmd, check=False, capture=True, timeout=15):
+    return subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        capture_output=capture,
+        timeout=timeout,
+    )
+
+
+def get_ath12k_patch_state() -> str:
+    """Return 'active' | 'pending_reboot' | 'missing' for Wave 13 ath12k fw_stats fix."""
+    kver = os.uname().release
+    patched_ko = Path(f"/lib/modules/{kver}/updates/tb710fu-wifi-ap/ath12k.ko")
+    if not patched_ko.is_file():
+        return "missing"
+    if REBOOT_FLAG.exists():
+        return "pending_reboot"
+    return "active"
+
+
+def get_proxy_state() -> dict:
+    """Detect whether host transparent proxy (TUN interface / policy table 2022) or local HTTP proxy is active."""
+    tun_if = ""
+    tun_active = False
+    for cand in ("Meta", "mihomo", "Clash", "sing-box", "tun0", "utun0"):
+        p = Path(f"/sys/class/net/{cand}")
+        if p.exists():
+            tun_if = cand
+            break
+    if tun_if:
+        rules = run(["ip", "rule", "show"]).stdout
+        if "lookup 2022" in rules or f"iif {tun_if}" in rules:
+            tun_active = True
+        else:
+            routes = run(["ip", "route", "show", "dev", tun_if]).stdout
+            tun_active = bool(routes.strip())
+
+    local_proxy = False
+    try:
+        import socket
+        with socket.create_connection(("127.0.0.1", 7890), timeout=0.15):
+            local_proxy = True
+    except OSError:
+        pass
+
+    if tun_active:
+        ptype = f"{tun_if} TUN"
+    elif local_proxy:
+        ptype = "local-http-only"
+    else:
+        ptype = "none"
+    return {
+        "proxy_active": tun_active,
+        "proxy_iface": tun_if if tun_active else "",
+        "proxy_type": ptype,
+        "local_http_proxy": local_proxy,
+    }
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CFG)
+    if CFG_PATH.is_file():
+        try:
+            data = json.loads(CFG_PATH.read_text())
+            if isinstance(data, dict):
+                cfg.update({k: v for k, v in data.items() if k in DEFAULT_CFG})
+        except (OSError, ValueError):
+            pass
+    cfg["route_mode"] = normalize_route_mode(cfg.get("route_mode", "inherit"))
+    return cfg
+
+
+def save_config(cfg: dict):
+    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CFG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(tmp, 0o644)
+    tmp.replace(CFG_PATH)
+
+
+def freq_to_channel(freq_mhz: int) -> int:
+    if 2412 <= freq_mhz <= 2472:
+        return (freq_mhz - 2407) // 5
+    if freq_mhz == 2484:
+        return 14
+    if 5180 <= freq_mhz <= 5885:
+        return (freq_mhz - 5000) // 5
+    if 5955 <= freq_mhz <= 7115:
+        return (freq_mhz - 5950) // 5
+    return 0
+
+
+def channel_to_freq(ch: int) -> int:
+    if 1 <= ch <= 13:
+        return 2407 + ch * 5
+    if ch == 14:
+        return 2484
+    if 36 <= ch <= 177:
+        return 5000 + ch * 5
+    return 0
+
+
+def get_sta_info() -> dict:
+    info = {
+        "connected": False,
+        "ssid": "",
+        "freq_mhz": 0,
+        "channel": 0,
+        "mac": "",
+        "beacon_int": 100,
+        "rx_bitrate": "--",
+    }
+    try:
+        mac_p = Path(f"/sys/class/net/{STA_IF}/address")
+        if mac_p.exists():
+            info["mac"] = mac_p.read_text().strip()
+        out = run(["iw", "dev", STA_IF, "link"], timeout=5).stdout
+        m_ssid = re.search(r"SSID:\s*(.+)", out)
+        m_freq = re.search(r"freq:\s*(\d+)", out)
+        m_bi = re.search(r"beacon int:\s*(\d+)", out)
+        m_rx = re.search(r"rx bitrate:\s*([^\n]+)", out)
+        if m_freq:
+            info["connected"] = True
+            info["freq_mhz"] = int(m_freq.group(1))
+            info["channel"] = freq_to_channel(info["freq_mhz"])
+        if m_ssid:
+            info["ssid"] = m_ssid.group(1).strip()
+        if m_bi:
+            bi = int(m_bi.group(1))
+            if 15 <= bi <= 65535:
+                info["beacon_int"] = bi
+        if m_rx:
+            info["rx_bitrate"] = m_rx.group(1).strip().split(" ")[0] + " Mbps"
+    except Exception:
+        pass
+    return info
+
+
+def derive_ap_mac(sta_mac: str) -> str:
+    parts = sta_mac.split(":")
+    if len(parts) != 6:
+        return "02:71:0f:aa:bb:01"
+    b = [int(x, 16) for x in parts]
+    b[0] = (b[0] | 0x02) & 0xFE
+    b[0] ^= 0x04
+    b[5] = (b[5] + 1) & 0xFF
+    return ":".join(f"{x:02x}" for x in b)
+
+
+def pick_channel(mode: str, requested_ch, sta_info: dict) -> tuple[str, int, int, int]:
+    """Return (hw_mode, channel, center_seg0, width_mhz)."""
+    if mode == "2g":
+        ch = int(requested_ch) if str(requested_ch).isdigit() else 6
+        if not (1 <= ch <= 13):
+            ch = 6
+        if sta_info["channel"] == ch and str(requested_ch) == "auto":
+            ch = 11 if ch != 11 else 1
+        return ("g", ch, 0, 20)
+
+    # 5 GHz 80 MHz non-DFS CN blocks:
+    # Block A (UNII-1): ch 36-48, center seg0 = 42 (23 dBm)
+    # Block B (UNII-3): ch 149-161, center seg0 = 155 (30 dBm)
+    if str(requested_ch).isdigit():
+        ch = int(requested_ch)
+        if 1 <= ch <= 13:
+            return ("g", ch, 0, 20)
+        if 36 <= ch <= 48:
+            return ("a", ch, 42, 80)
+        if 149 <= ch <= 161:
+            return ("a", ch, 155, 80)
+        return ("a", ch, 0, 20)
+
+    sta_ch = sta_info.get("channel", 0)
+    # WCN7850 CN firmware outputs full 17-18 dBm on UNII-1 (ch 36-48, 80 MHz seg0=42),
+    # whereas UNII-3 (ch 149+) AP drops to 5 dBm on TB710FU. Always prefer UNII-1 in auto mode:
+    # if upstream STA is already in ch 36-48, match its primary channel (zero MCC switch);
+    # otherwise use ch 36 (80 MHz) for full-power dual-channel concurrent STA+AP!
+    if 36 <= sta_ch <= 48:
+        return ("a", sta_ch, 42, 80)
+    return ("a", 36, 42, 80)
+
+
+def hostapd_supports_eht() -> bool:
+    try:
+        out = subprocess.check_output(["strings", "/usr/sbin/hostapd"], text=True, stderr=subprocess.DEVNULL)
+        return "eht_oper_chwidth" in out
+    except Exception:
+        return False
+
+
+def ht_capab_for_5g(ch: int, width: int) -> str:
+    if width <= 20:
+        return "[SHORT-GI-20]"
+    if ch in (36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157):
+        return "[HT40+][SHORT-GI-20][SHORT-GI-40]"
+    if ch in (40, 48, 56, 64, 104, 112, 120, 128, 136, 144, 153, 161):
+        return "[HT40-][SHORT-GI-20][SHORT-GI-40]"
+    return "[SHORT-GI-20]"
+
+
+def phy0_has_active_5g() -> bool:
+    reg_out = run(["iw", "reg", "get"]).stdout
+    if "phy#0" not in reg_out or "country CN" not in reg_out.split("phy#0", 1)[1][:80]:
+        return False
+    phy_out = run(["iw", "phy0", "info"]).stdout
+    m = re.search(r"5180\.0 MHz \[36\][^\n]*", phy_out)
+    return bool(m and "(no IR)" not in m.group(0) and "(disabled)" not in m.group(0))
+
+
+def ensure_cn_regdom(wait_sec: float = 2.0):
+    """Ensure self-managed ath12k phy#0 is on CN with active 5 GHz channels."""
+    if not Path(f"/sys/class/net/{STA_IF}").exists():
+        return
+    deadline = time.monotonic() + wait_sec
+    reloaded = False
+    while time.monotonic() < deadline:
+        if phy0_has_active_5g():
+            return
+        if not reloaded and (deadline - time.monotonic()) < (wait_sec - 0.35):
+            run(["modprobe", "-r", "tb_wifi_regdom_sync"])
+            run(["modprobe", "tb_wifi_regdom_sync"])
+            reloaded = True
+        time.sleep(0.1)
+
+
+def write_hostapd_conf(ssid: str, psk: str, mode: str, hw_mode: str, ch: int, seg0: int, width: int, beacon_int: int = 100):
+    # NOTE: Do NOT set country_code / ieee80211d here!
+    # WCN7850 ath12k is REGULATORY_WIPHY_SELF_MANAGED; phy#0 is kept on CN by
+    # tb_wifi_regdom_sync.ko. Adding country_code=CN stalls hostapd in COUNTRY_UPDATE.
+    lines = [
+        f"interface={AP_IF}",
+        "driver=nl80211",
+        f"ctrl_interface={HOSTAPD_CTRL}",
+        "ctrl_interface_group=0",
+        f"ssid={ssid}",
+        f"hw_mode={hw_mode}",
+        f"channel={ch}",
+        f"beacon_int={beacon_int}",
+        "wmm_enabled=1",
+        "ap_isolate=0",
+        "disassoc_low_ack=0",
+        "ap_max_inactivity=600",
+        "wpa_group_rekey=86400",
+        "ieee80211n=1",
+        "auth_algs=1",
+        "wpa=2",
+        f"wpa_passphrase={psk}",
+        "rsn_pairwise=CCMP",
+    ]
+    if hw_mode == "a":
+        lines.append(f"ht_capab={ht_capab_for_5g(ch, width)}")
+        lines.append("ieee80211ac=1")
+        if width == 80 and seg0:
+            lines.append("vht_oper_chwidth=1")
+            lines.append(f"vht_oper_centr_freq_seg0_idx={seg0}")
+        else:
+            lines.append("vht_oper_chwidth=0")
+        lines.append("ieee80211ax=1")
+        if width == 80 and seg0:
+            lines.append("he_oper_chwidth=1")
+            lines.append(f"he_oper_centr_freq_seg0_idx={seg0}")
+        else:
+            lines.append("he_oper_chwidth=0")
+
+        if mode == "wifi7":
+            if hostapd_supports_eht():
+                lines.append("ieee80211be=1")
+                if width == 80 and seg0:
+                    lines.append("eht_oper_chwidth=1")
+                    lines.append(f"eht_oper_centr_freq_seg0_idx={seg0}")
+                else:
+                    lines.append("eht_oper_chwidth=0")
+            lines.append("wpa_key_mgmt=SAE")
+            lines.append("ieee80211w=2")
+            lines.append("sae_pwe=2")
+            lines.append("sae_groups=19")
+            lines.append("sae_require_mfp=1")
+        else:
+            # Wi-Fi 6 WPA2/WPA3 transition for universal phone/laptop/QR compatibility
+            lines.append("wpa_key_mgmt=WPA-PSK SAE")
+            lines.append("ieee80211w=1")
+            lines.append("sae_pwe=2")
+            lines.append("sae_groups=19")
+    else:
+        # 2.4 GHz DBS independent physical radio (zero MCC switching against 5 GHz STA)
+        lines.append("ht_capab=[SHORT-GI-20]")
+        lines.append("ieee80211ax=1")
+        lines.append("wpa_key_mgmt=WPA-PSK")
+
+    HOSTAPD_CONF.write_text("\n".join(lines) + "\n")
+    os.chmod(HOSTAPD_CONF, 0o600)
+
+
+def pid_alive(pid_file: Path) -> int:
+    if not pid_file.is_file():
+        return 0
+    try:
+        pid = int(pid_file.read_text().strip())
+        if pid <= 0:
+            return 0
+    except (OSError, ValueError):
+        return 0
+    alive = False
+    try:
+        os.kill(pid, 0)
+        alive = True
+    except PermissionError:
+        # Process exists, owned by root/nobody when status runs unprivileged
+        alive = True
+    except (ProcessLookupError, OSError):
+        return 0
+    if alive:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            state = stat.rsplit(")", 1)[1].split()[0]
+            if state == "Z":
+                return 0
+        except OSError:
+            pass
+        return pid
+    return 0
+
+
+def kill_pidfile(pid_file: Path):
+    pid = pid_alive(pid_file)
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not pid_alive(pid_file):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid_file):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    pid_file.unlink(missing_ok=True)
+
+
+def cleanup_net():
+    run(["nft", "delete", "table", "inet", NFT_TABLE])
+    while run(["ip", "rule", "del", "pref", "5000"]).returncode == 0:
+        pass
+    while run(["ip", "rule", "del", "pref", "5005"]).returncode == 0:
+        pass
+    run(["ip", "route", "flush", "cache"])
+    if Path(f"/sys/class/net/{AP_IF}").exists():
+        run(["ip", "link", "set", AP_IF, "down"])
+        run(["iw", "dev", AP_IF, "del"])
+    if HOSTAPD_CTRL.exists():
+        shutil.rmtree(HOSTAPD_CTRL, ignore_errors=True)
+
+
+def setup_nft_and_routing(route_mode: str):
+    route_mode = normalize_route_mode(route_mode)
+    Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
+    rp_path = Path(f"/proc/sys/net/ipv4/conf/{AP_IF}/rp_filter")
+    if rp_path.exists():
+        rp_path.write_text("0\n")
+
+    while run(["ip", "rule", "del", "pref", "5000"]).returncode == 0:
+        pass
+    while run(["ip", "rule", "del", "pref", "5005"]).returncode == 0:
+        pass
+
+    # Always keep return traffic destined TO hotspot clients in main table (out ap0)
+    run(["ip", "rule", "add", "pref", "5000", "to", AP_SUBNET, "lookup", "main"])
+    if route_mode == "direct":
+        # Direct NAT out main table, explicitly bypassing host TUN policy tables & Tailscale (table 52)
+        run(["ip", "rule", "add", "pref", "5005", "iif", AP_IF, "lookup", "main"])
+    run(["ip", "route", "flush", "cache"])
+
+    nft_rules = f"""table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+
+table inet {NFT_TABLE} {{
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname "{AP_IF}" udp dport {{ 53, 67, 68 }} accept
+        iifname "{AP_IF}" tcp dport 53 accept
+    }}
+
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname "{AP_IF}" tcp flags syn tcp option maxseg size set rt mtu
+        oifname "{AP_IF}" tcp flags syn tcp option maxseg size set rt mtu
+        iifname "{AP_IF}" accept
+        oifname "{AP_IF}" ct state established,related accept
+    }}
+
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr {AP_SUBNET} oifname != "{AP_IF}" masquerade
+    }}
+}}
+"""
+    p = subprocess.run(["nft", "-f", "-"], input=nft_rules, text=True, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"nftables setup failed: {p.stderr.strip()}")
+
+
+def get_clients() -> list[dict]:
+    clients = {}
+    if Path(f"/sys/class/net/{AP_IF}").exists():
+        out = run(["iw", "dev", AP_IF, "station", "dump"], timeout=5).stdout
+        cur_mac = None
+        for line in out.splitlines():
+            m = re.match(r"Station\s+([0-9a-f:]{17})", line, re.I)
+            if m:
+                cur_mac = m.group(1).lower()
+                clients[cur_mac] = {"mac": cur_mac, "ip": "", "host": "", "signal": ""}
+            elif cur_mac and "signal:" in line:
+                clients[cur_mac]["signal"] = line.split("signal:", 1)[1].strip()
+    if DNSMASQ_LEASES.is_file():
+        for line in DNSMASQ_LEASES.read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                mac = parts[1].lower()
+                if mac in clients:
+                    clients[mac]["ip"] = parts[2]
+                    clients[mac]["host"] = "" if parts[3] == "*" else parts[3]
+    return list(clients.values())
+
+
+def get_status(include_clients: bool = True) -> dict:
+    cfg = load_config()
+    sta = get_sta_info()
+    hp_pid = pid_alive(HOSTAPD_PID)
+    dm_pid = pid_alive(DNSMASQ_PID)
+    ap_exists = Path(f"/sys/class/net/{AP_IF}").exists()
+    running = bool(hp_pid and dm_pid and ap_exists)
+    stale_ap = bool(ap_exists and not running)
+
+    saved = {}
+    if STATE_JSON.is_file():
+        try:
+            saved = json.loads(STATE_JSON.read_text())
+        except (OSError, ValueError):
+            saved = {}
+
+    ap_freq = 0
+    ap_ch = saved.get("channel", 0)
+    ap_width = saved.get("width_mhz", 0)
+    if running:
+        out = run(["iw", "dev", AP_IF, "info"], timeout=5).stdout
+        m = re.search(r"channel\s+(\d+)\s+\((\d+)\s+MHz\)(?:,\s+width:\s+(\d+)\s+MHz)?", out)
+        if m:
+            ap_ch = int(m.group(1))
+            ap_freq = int(m.group(2))
+            if m.group(3):
+                ap_width = int(m.group(3))
+
+    proxy = get_proxy_state()
+    eff_route = normalize_route_mode(saved.get("route_mode", cfg["route_mode"]) if running else cfg["route_mode"])
+
+    return {
+        "running": running,
+        "stale_ap": stale_ap,
+        "ath12k_patch_state": get_ath12k_patch_state(),
+        "ssid": saved.get("ssid", cfg["ssid"]) if running else cfg["ssid"],
+        "psk": saved.get("psk", cfg["psk"]) if running else cfg["psk"],
+        "mode": cfg["mode"],
+        "actual_mode": saved.get("actual_mode", cfg["mode"]) if running else cfg["mode"],
+        "configured_channel": str(cfg.get("channel", "auto")),
+        "route_mode": eff_route,
+        "proxy_active": proxy["proxy_active"],
+        "proxy_iface": proxy["proxy_iface"],
+        "proxy_type": proxy["proxy_type"],
+        "local_http_proxy": proxy["local_http_proxy"],
+        "channel": ap_ch if running else 0,
+        "freq_mhz": ap_freq if running else 0,
+        "width_mhz": ap_width if running else 0,
+        "concurrent_dual_ch": bool(running and sta["connected"] and ap_ch and sta["channel"] and ap_ch != sta["channel"]),
+        "sta_connected": sta["connected"],
+        "sta_ssid": sta["ssid"],
+        "sta_channel": sta["channel"],
+        "sta_freq_mhz": sta["freq_mhz"],
+        "sta_rx_bitrate": sta["rx_bitrate"],
+        "ip": AP_IP,
+        "clients": (get_clients() if (running and include_clients) else []),
+    }
+
+
+def stop_ap(quiet=False):
+    kill_pidfile(HOSTAPD_PID)
+    kill_pidfile(DNSMASQ_PID)
+    cleanup_net()
+    STATE_JSON.unlink(missing_ok=True)
+    if not quiet:
+        print(json.dumps(get_status(include_clients=False), ensure_ascii=False))
+
+
+def try_launch_hostapd(ssid, psk, mode, hw_mode, ch, seg0, width, beacon_int=100) -> tuple[bool, str]:
+    kill_pidfile(HOSTAPD_PID)
+    write_hostapd_conf(ssid, psk, mode, hw_mode, ch, seg0, width, beacon_int=beacon_int)
+    HOSTAPD_LOG.unlink(missing_ok=True)
+    p = run(["hostapd", "-B", "-P", str(HOSTAPD_PID), "-f", str(HOSTAPD_LOG), str(HOSTAPD_CONF)])
+    if HOSTAPD_LOG.is_file():
+        os.chmod(HOSTAPD_LOG, 0o644)
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout or "").strip()
+        if HOSTAPD_LOG.is_file():
+            err += " | " + HOSTAPD_LOG.read_text().strip()[-600:]
+        return False, err
+    for _ in range(35):
+        if pid_alive(HOSTAPD_PID):
+            out = run(["iw", "dev", AP_IF, "info"], timeout=5).stdout
+            if "channel " in out:
+                return True, ""
+        else:
+            break
+        time.sleep(0.15)
+    err = HOSTAPD_LOG.read_text().strip()[-600:] if HOSTAPD_LOG.is_file() else "hostapd exited early"
+    kill_pidfile(HOSTAPD_PID)
+    return False, err
+
+
+def start_ap(args):
+    if os.geteuid() != 0:
+        print("ERROR: 需要 sudo 权限启动热点", file=sys.stderr)
+        sys.exit(1)
+    if not shutil.which("hostapd"):
+        print("ERROR: 未安装 hostapd，请先运行 apply_wave3_system.sh", file=sys.stderr)
+        sys.exit(1)
+
+    patch_state = get_ath12k_patch_state()
+    if patch_state == "pending_reboot" and not getattr(args, "force", False):
+        print(
+            "ERROR: ath12k 并发防卡死内核补丁已部署，需先重启系统一次后再开启并发热点（避免旧驱动触发 wiphy_lock 卡死）",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    if patch_state == "missing" and not getattr(args, "force", False):
+        print(
+            "ERROR: 检测到原厂未修补 ath12k 驱动（STA+AP 并发会触发 fw_stats -71 卡死），请先运行 Wave 13 修复脚本并重启",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+
+    cfg = load_config()
+    if args.ssid:
+        cfg["ssid"] = args.ssid
+    if args.psk:
+        if len(args.psk) < 8:
+            print("ERROR: Wi-Fi 密码至少需要 8 位", file=sys.stderr)
+            sys.exit(2)
+        cfg["psk"] = args.psk
+    if args.mode:
+        cfg["mode"] = args.mode
+    if args.route:
+        cfg["route_mode"] = normalize_route_mode(args.route)
+    if args.channel:
+        cfg["channel"] = args.channel
+    save_config(cfg)
+
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    stop_ap(quiet=True)
+
+    try:
+        ensure_cn_regdom(wait_sec=1.5)
+
+        sta = get_sta_info()
+        ap_mac = derive_ap_mac(sta["mac"])
+        sta_bi = sta.get("beacon_int", 100)
+
+        p = run(["iw", "dev", STA_IF, "interface", "add", AP_IF, "type", "__ap"])
+        if p.returncode != 0:
+            raise RuntimeError(f"创建虚拟接口 {AP_IF} 失败: {p.stderr.strip()}")
+
+        run(["ip", "link", "set", AP_IF, "address", ap_mac], check=True)
+        run(["ip", "addr", "flush", "dev", AP_IF])
+        run(["ip", "addr", "add", AP_CIDR, "dev", AP_IF], check=True)
+        run(["ip", "link", "set", AP_IF, "up"], check=True)
+
+        # ath12k_mac_op_add_interface() schedules async regd work on ap0 UP; wait for CN guard
+        time.sleep(0.15)
+        ensure_cn_regdom(wait_sec=2.0)
+
+        mode = cfg["mode"]
+        hw_mode, ch, seg0, width = pick_channel(mode, cfg["channel"], sta)
+        attempts = [(mode, hw_mode, ch, seg0, width)]
+        if mode == "wifi7":
+            attempts.append(("wifi6", hw_mode, ch, seg0, width))
+        if hw_mode == "a" and width == 80:
+            attempts.append(("wifi6", "a", ch, 0, 20))
+        if hw_mode == "a" and sta["connected"] and 36 <= sta["channel"] <= 165 and sta["channel"] != ch:
+            s_hw, s_ch, s_seg, s_w = pick_channel("wifi6", sta["channel"], sta)
+            attempts.append(("wifi6", s_hw, s_ch, s_seg, s_w))
+            if s_w != 20:
+                attempts.append(("wifi6", "a", s_ch, 0, 20))
+        if hw_mode == "a" and str(cfg["channel"]) == "auto":
+            attempts.append(("2g", "g", 6, 0, 20))
+
+        launched = False
+        actual_mode = mode
+        attempt_errors = []
+        for a_mode, a_hw, a_ch, a_seg, a_w in attempts:
+            if a_hw == "a":
+                ensure_cn_regdom(wait_sec=1.0)
+            ok, err = try_launch_hostapd(cfg["ssid"], cfg["psk"], a_mode, a_hw, a_ch, a_seg, a_w, beacon_int=sta_bi)
+            if ok:
+                launched = True
+                actual_mode, hw_mode, ch, seg0, width = a_mode, a_hw, a_ch, a_seg, a_w
+                break
+            attempt_errors.append(f"[{a_mode} {a_hw} ch{a_ch} {a_w}MHz]: {err}")
+
+        if not launched:
+            raise RuntimeError("hostapd 启动失败:\n" + "\n".join(attempt_errors))
+
+        DNSMASQ_LEASES.touch(exist_ok=True)
+        dm_cmd = [
+            "dnsmasq",
+            f"--interface={AP_IF}",
+            "--except-interface=lo",
+            "--bind-interfaces",
+            f"--listen-address={AP_IP}",
+            "--conf-file=/dev/null",
+            "--no-hosts",
+            "--dhcp-authoritative",
+            "--dhcp-range=192.168.77.10,192.168.77.200,255.255.255.0,12h",
+            f"--dhcp-option=option:router,{AP_IP}",
+            f"--dhcp-leasefile={DNSMASQ_LEASES}",
+            f"--pid-file={DNSMASQ_PID}",
+        ]
+        if cfg["route_mode"] == "direct":
+            dm_cmd.extend([
+                "--port=0",
+                "--dhcp-option=option:dns-server,223.5.5.5,119.29.29.29",
+            ])
+        else:
+            dm_cmd.extend([
+                "--cache-size=0",
+                "--filter-AAAA",
+                f"--dhcp-option=option:dns-server,{AP_IP}",
+                "--server=1.1.1.1",
+                "--server=223.5.5.5",
+            ])
+        p = run(dm_cmd)
+        if p.returncode != 0:
+            raise RuntimeError(f"dnsmasq 启动失败: {p.stderr.strip()}")
+
+        setup_nft_and_routing(cfg["route_mode"])
+
+        # Brief stability verification: ensure hostapd & dnsmasq survived initial bring-up
+        time.sleep(0.35)
+        if not pid_alive(HOSTAPD_PID) or not pid_alive(DNSMASQ_PID):
+            tail = HOSTAPD_LOG.read_text().strip()[-400:] if HOSTAPD_LOG.is_file() else ""
+            raise RuntimeError(f"热点守护进程启动后异常退出: {tail}")
+
+        STATE_JSON.write_text(json.dumps({
+            "ssid": cfg["ssid"],
+            "psk": cfg["psk"],
+            "mode": cfg["mode"],
+            "actual_mode": actual_mode,
+            "route_mode": cfg["route_mode"],
+            "channel": ch,
+            "width_mhz": width,
+        }, ensure_ascii=False))
+        os.chmod(STATE_JSON, 0o644)
+        print(json.dumps(get_status(), ensure_ascii=False))
+    except BaseException as exc:
+        stop_ap(quiet=True)
+        if isinstance(exc, SystemExit):
+            raise
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TB710FU Wi-Fi 6/7 Dual-Channel Concurrent Hotspot")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_start = sub.add_parser("start")
+    p_start.add_argument("--ssid")
+    p_start.add_argument("--psk")
+    p_start.add_argument("--mode", choices=["wifi7", "wifi6", "2g"])
+    p_start.add_argument("--route", choices=["inherit", "clash", "direct"])
+    p_start.add_argument("--channel")
+    p_start.add_argument("--force", action="store_true", help="Bypass ath12k patch check (debug only)")
+
+    sub.add_parser("stop")
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("--no-clients", action="store_true", help="Skip iw station dump for light polling")
+
+    p_cfg = sub.add_parser("config")
+    p_cfg.add_argument("--ssid")
+    p_cfg.add_argument("--psk")
+    p_cfg.add_argument("--mode", choices=["wifi7", "wifi6", "2g"])
+    p_cfg.add_argument("--route", choices=["inherit", "clash", "direct"])
+    p_cfg.add_argument("--channel")
+
+    p_kick = sub.add_parser("kick")
+    p_kick.add_argument("mac")
+
+    args = ap.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "status":
+        include_clients = not getattr(args, "no_clients", False)
+        print(json.dumps(get_status(include_clients=include_clients), ensure_ascii=False))
+    elif cmd == "start":
+        start_ap(args)
+    elif cmd == "stop":
+        if os.geteuid() != 0:
+            print("ERROR: 需要 sudo 权限关闭热点", file=sys.stderr)
+            sys.exit(1)
+        stop_ap()
+    elif cmd == "kick":
+        if os.geteuid() != 0:
+            print("ERROR: 需要 sudo 权限踢出设备", file=sys.stderr)
+            sys.exit(1)
+        mac = args.mac.strip().lower()
+        if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+            print("ERROR: 无效的 MAC 地址", file=sys.stderr)
+            sys.exit(2)
+        if not Path(f"/sys/class/net/{AP_IF}").exists():
+            print("ERROR: 热点未运行", file=sys.stderr)
+            sys.exit(1)
+        p = run(["iw", "dev", AP_IF, "station", "del", mac])
+        if p.returncode != 0:
+            print(f"ERROR: 踢出失败: {p.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"kicked": mac, "ok": True}, ensure_ascii=False))
+    elif cmd == "config":
+        if os.geteuid() != 0:
+            print("ERROR: 需要 sudo 权限修改配置", file=sys.stderr)
+            sys.exit(1)
+        cfg = load_config()
+        if args.ssid:
+            cfg["ssid"] = args.ssid
+        if args.psk:
+            if len(args.psk) < 8:
+                print("ERROR: Wi-Fi 密码至少需要 8 位", file=sys.stderr)
+                sys.exit(2)
+            cfg["psk"] = args.psk
+        if args.mode:
+            cfg["mode"] = args.mode
+        if args.route:
+            cfg["route_mode"] = normalize_route_mode(args.route)
+        if args.channel:
+            cfg["channel"] = args.channel
+        save_config(cfg)
+        print(json.dumps(cfg, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""TB710FU AirPlay 2 Wireless Screen Mirroring & Audio Receiver (UxPlay + SM8650 Iris HW Decode)."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+PID_FILE = RUN_DIR / "tb-airplay.pid"
+LOG_FILE = RUN_DIR / "tb-airplay.log"
+AIRPLAY_NAME = os.environ.get("TB_AIRPLAY_NAME", "TB710FU-3.2K")
+
+
+def pid_alive() -> int:
+    if not PID_FILE.is_file():
+        return 0
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return 0
+
+
+def get_status() -> dict:
+    pid = pid_alive()
+    return {
+        "running": pid > 0,
+        "installed": bool(shutil.which("uxplay")),
+        "pid": pid,
+        "name": AIRPLAY_NAME,
+    }
+
+
+def start_airplay():
+    if not shutil.which("uxplay"):
+        print("ERROR: 未安装 uxplay，请先运行 apply_wave6_system.sh", file=sys.stderr)
+        sys.exit(1)
+    if pid_alive():
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return
+
+    # Use SM8650 Iris VA-API hardware decoder (vah264dec / vah265dec) + Wayland GL + PipeWire audio
+    cmd = [
+        "uxplay",
+        "-n", AIRPLAY_NAME,
+        "-nh",
+        "-s", "2560x1600@60",
+        "-fps", "60",
+        "-h265",
+        "-vs", "glimagesink",
+        "-as", "pipewiresink",
+    ]
+    log_fp = LOG_FILE.open("w")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        # Fallback to default uxplay pipeline if custom sink args failed
+        log_fp.close()
+        log_fp = LOG_FILE.open("w")
+        proc = subprocess.Popen(
+            ["uxplay", "-n", AIRPLAY_NAME, "-nh"],
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            log_fp.close()
+            err = LOG_FILE.read_text()[-300:] if LOG_FILE.is_file() else "uxplay exited"
+            print(f"ERROR: AirPlay 启动失败: {err}", file=sys.stderr)
+            sys.exit(1)
+
+    PID_FILE.write_text(f"{proc.pid}\n")
+    subprocess.run([
+        "notify-send", "-i", "video-display-symbolic",
+        "AirPlay 无线投屏接收已开启",
+        f"在 iPhone / iPad / Mac 屏幕镜像中选择「{AIRPLAY_NAME}」即可投屏到 3.2K 平板屏",
+    ], stderr=subprocess.DEVNULL)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def stop_airplay():
+    pid = pid_alive()
+    if pid > 0:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for _ in range(15):
+            if not pid_alive():
+                break
+            time.sleep(0.1)
+        if pid_alive():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    PID_FILE.unlink(missing_ok=True)
+    subprocess.run([
+        "notify-send", "-i", "video-display-symbolic",
+        "已关闭 AirPlay 无线投屏接收",
+        "已释放投屏接收服务",
+    ], stderr=subprocess.DEVNULL)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd in ("on", "start"):
+        start_airplay()
+    elif cmd in ("off", "stop"):
+        stop_airplay()
+    elif cmd == "toggle":
+        if pid_alive():
+            stop_airplay()
+        else:
+            start_airplay()
+    else:
+        print(json.dumps(get_status(), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -46,13 +46,18 @@ bash apply.sh
 # 3. Optional: sync /etc/environment.d/80-tb710fu-gpu.conf (removes legacy system-wide noubwc cap)
 sudo bash sync-system-env.sh
 
-# 4. Optional: 4K streaming TCP sysctl tuning & load streaming/youtube-fullscreen-fix/ as unpacked Chromium extension
+# 4. Optional: Adreno 750 OpenCL 3.0 (Rusticl), Hexagon 45 TOPS CDSP NPU, Iris HW Encoder/Recorder & GPU Monitor
+sudo bash opencl-and-compute/install-compute-media.sh
+
+# 5. Optional: 4K streaming TCP sysctl tuning & load streaming/youtube-fullscreen-fix/ as unpacked Chromium extension
 sudo bash streaming/optimize-youtube-4k.sh
 
 # Verify anytime
 ~/.local/bin/tb710fu-gpu-guard --check
+tb-hw-encode test
 
 # Rollback
 bash rollback.sh
 sudo bash vaapi/install-vaapi.sh --rollback
+sudo bash opencl-and-compute/install-compute-media.sh --rollback
 ```

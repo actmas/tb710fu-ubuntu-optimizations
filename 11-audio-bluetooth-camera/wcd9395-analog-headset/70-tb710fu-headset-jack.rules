@@ -1,0 +1,2 @@
+# TB710FU Stage 10: Must run before 73-seat-late.rules so TAG+="uaccess" grants active seat ACL.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Headset Jack*", TAG+="uaccess", MODE="0660", GROUP="input"

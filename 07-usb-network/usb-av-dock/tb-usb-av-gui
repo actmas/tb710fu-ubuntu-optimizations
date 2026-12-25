@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""TB710FU USB-C Plug-and-Play Audio/Video Dock (GTK4 + Libadwaita).
+
+Manages Wave 10 zero-driver USB-C peripheral modes:
+  1. USB-C Hi-Fi Quad-Speaker Soundcard + WebRTC AEC Mic (UAC2 48kHz Stereo + pw-loopback)
+  2. USB-C 13MP Plug-and-Play Webcam (UVC 1080p/720p MJPEG via GStreamer uvcsink)
+  3. All-in-One USB-C Conference Dock (UVC 1080p Webcam + UAC2 Duplex Audio on 1 cable)
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+HOME = Path.home()
+AV_BIN = str(HOME / ".local/bin/tb-usb-av")
+CAM_FOCUS_BIN = str(HOME / ".local/bin/tb-cam-focus")
+DISP_GUI_BIN = str(HOME / ".local/bin/tb-usb-display-gui")
+
+MODE_KEYS = ["off", "audio", "webcam", "conference"]
+MODE_LABELS = [
+    "关闭（释放 USB-C 端口给普通充电/传输）",
+    "USB-C 无损四扬声器声卡（UAC2 48kHz 立体声）",
+    "USB-C 免驱 13MP 超级摄像头（UVC 1080p/720p）",
+    "USB-C 全能视频会议底座（摄像头 + 降噪麦 + 四扬声器）",
+]
+CAM_KEYS = ["front", "rear", "macro"]
+CAM_LABELS = [
+    "前置 13MP 摄像头（GC13A2 · 推荐视频会议）",
+    "后置 13MP 主摄（OV13B10 · 高画质/支持对焦）",
+    "后置 2MP 微距（GC02M1 · 文档/实物特写）",
+]
+
+
+def run(cmd: list[str], timeout: int = 20) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def collect_state() -> dict:
+    ok, out, _ = run([AV_BIN, "status"], timeout=6)
+    if ok and out:
+        try:
+            return json.loads(out)
+        except ValueError:
+            pass
+    return {"installed": False, "active": False, "mode": "off"}
+
+
+class UsbAvDockWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="USB-C 影音外设坞")
+        self.set_default_size(660, 700)
+        self._syncing = False
+        self._busy = False
+        self._state: dict = {}
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref.set_tooltip_text("立即刷新外设状态")
+        ref.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref)
+
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: Mode Switch ---
+        g_mode = Adw.PreferencesGroup(
+            title="USB-C 免驱外设模式（对端零软件安装）",
+            description="插进 Windows / Mac / Linux / iPhone / Switch 即可自动识别为标准 USB 摄像头或 Hi-Fi 声卡",
+        )
+        self._mode_combo = Adw.ComboRow(
+            title="当前外设工作模式",
+            model=Gtk.StringList.new(MODE_LABELS),
+        )
+        self._mode_combo.connect("notify::selected", self._on_mode_changed)
+        g_mode.add(self._mode_combo)
+
+        self._status_row = Adw.ActionRow(
+            title="实时连接与推流状态",
+            subtitle="读取中…",
+        )
+        self._apply_btn = Gtk.Button(label="重新应用")
+        self._apply_btn.set_valign(Gtk.Align.CENTER)
+        self._apply_btn.connect("clicked", lambda *_: self._apply_current_selection())
+        self._stop_btn = Gtk.Button(label="一键关闭")
+        self._stop_btn.add_css_class("destructive-action")
+        self._stop_btn.set_valign(Gtk.Align.CENTER)
+        self._stop_btn.connect("clicked", lambda *_: self._run_av(["off"], "已关闭 USB-C 影音外设模式"))
+        self._stop_btn.set_visible(False)
+        self._status_row.add_suffix(self._apply_btn)
+        self._status_row.add_suffix(self._stop_btn)
+        g_mode.add(self._status_row)
+        page.add(g_mode)
+
+        # --- Group 2: Camera & Audio Options ---
+        g_opt = Adw.PreferencesGroup(
+            title="摄像头与音频桥接参数",
+            description="音频模式自动直通四扬声器 EQ 与随屏翻转；摄像头模式自适应主机请求的 1080p 或 720p 30fps",
+        )
+        self._cam_combo = Adw.ComboRow(
+            title="UVC 摄像头镜头选择",
+            model=Gtk.StringList.new(CAM_LABELS),
+        )
+        self._cam_combo.connect("notify::selected", self._on_opt_changed)
+        g_opt.add(self._cam_combo)
+
+        self._mic_sw = Adw.SwitchRow(
+            title="同步向电脑输出 WebRTC 降噪麦克风",
+            subtitle="开启后电脑同时获得 TB710FU 的回声消除降噪麦（适合视频会议与语音通话）",
+        )
+        self._mic_sw.set_active(True)
+        self._mic_sw.connect("notify::active", self._on_opt_changed)
+        g_opt.add(self._mic_sw)
+
+        af_row = Adw.ActionRow(
+            title="后置 13MP 主摄对焦控制（使用后置镜头当摄像头时）",
+            subtitle="支持一键快速反差自动对焦，或打开手动滑块窗口微调焦距",
+        )
+        af_btn = Gtk.Button(label="一键对焦")
+        af_btn.set_valign(Gtk.Align.CENTER)
+        af_btn.connect("clicked", self._on_autofocus)
+        af_gui_btn = Gtk.Button(label="对焦窗口")
+        af_gui_btn.set_valign(Gtk.Align.CENTER)
+        af_gui_btn.connect("clicked", lambda *_: self._launch([CAM_FOCUS_BIN], "已打开后置主摄对焦窗口"))
+        af_row.add_suffix(af_btn)
+        af_row.add_suffix(af_gui_btn)
+        g_opt.add(af_row)
+        page.add(g_opt)
+
+        # --- Group 3: Companion USB Display ---
+        g_more = Adw.PreferencesGroup(
+            title="联动 USB-C 能力",
+        )
+        disp_row = Adw.ActionRow(
+            title="切换到 USB 便携副屏中心（Moonlight Iris 硬解 + 自动弹出驱动盘）",
+            subtitle="开启副屏会自动释放当前影音外设坞，两种 USB-C 模式互不冲突",
+        )
+        disp_btn = Gtk.Button(label="打开副屏中心")
+        disp_btn.set_valign(Gtk.Align.CENTER)
+        disp_btn.connect("clicked", lambda *_: self._launch([DISP_GUI_BIN], "已打开 USB 便携副屏中心"))
+        disp_row.add_suffix(disp_btn)
+        g_more.add(disp_row)
+        page.add(g_more)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+        self._timer = GLib.timeout_add_seconds(3, self._on_tick)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        return False
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        if busy:
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+        self._mode_combo.set_sensitive(not busy)
+        self._apply_btn.set_sensitive(not busy)
+        self._stop_btn.set_sensitive(not busy)
+
+    def _launch(self, cmd: list[str], msg: str):
+        try:
+            subprocess.Popen(cmd, start_new_session=True)
+            self._toast(msg)
+        except Exception as exc:
+            self._toast(f"启动失败：{exc}")
+
+    def _on_tick(self):
+        if not self._busy:
+            self.refresh_async()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self):
+        def worker():
+            st = collect_state()
+            GLib.idle_add(self._apply_state, st)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict):
+        self._state = st
+        self._syncing = True
+        try:
+            mode = st.get("mode", "off")
+            if mode not in MODE_KEYS:
+                mode = "off"
+            self._mode_combo.set_selected(MODE_KEYS.index(mode))
+
+            cam = st.get("cam", "front")
+            if cam in CAM_KEYS:
+                self._cam_combo.set_selected(CAM_KEYS.index(cam))
+
+            mic_on = bool(st.get("mic_enabled", True))
+            if self._mic_sw.get_active() != mic_on:
+                self._mic_sw.set_active(mic_on)
+
+            active = bool(st.get("active"))
+            self._stop_btn.set_visible(active)
+
+            if not st.get("installed", False):
+                self._status_row.set_subtitle("未部署系统后端（请先运行 sudo bash opt_20261224_wave10/apply_wave10_system.sh）")
+            elif not active:
+                self._status_row.set_subtitle("已关闭（零后台占用）· 选择上方模式即可一键启用免驱 USB-C 外设")
+            else:
+                parts = [f"速率: {st.get('usb_speed') or '等待插入主机'}"]
+                if mode in ("audio", "conference"):
+                    spk_s = "四扬声器直通中" if st.get("spk_bridge_alive") else "音频桥待就绪"
+                    mic_s = "降噪麦输出中" if st.get("mic_bridge_alive") else ("麦已关" if not mic_on else "麦待就绪")
+                    parts.append(f"UAC2: {st.get('uac2_card') or 'UAC2Gadget'} ({spk_s} / {mic_s})")
+                if mode in ("webcam", "conference"):
+                    uvc_s = "uvcsink 推流就绪" if st.get("uvc_stream_alive") else "推流未运行"
+                    parts.append(f"UVC: {st.get('uvc_dev') or '/dev/video*'} ({uvc_s})")
+                self._status_row.set_subtitle(" · ".join(parts))
+        finally:
+            self._syncing = False
+        return False
+
+    def _run_av(self, args: list[str], ok_msg: str):
+        if self._busy:
+            return
+        self._set_busy(True)
+
+        def worker():
+            ok, out, err = run([AV_BIN] + args, timeout=25)
+            def done():
+                self._set_busy(False)
+                if ok:
+                    self._toast(ok_msg)
+                    if out:
+                        try:
+                            self._apply_state(json.loads(out))
+                        except ValueError:
+                            self.refresh_async()
+                else:
+                    self._toast(f"切换失败：{err or out or '请先运行 Wave 10 部署脚本'}")
+                    self.refresh_async()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_current_selection(self):
+        mode = MODE_KEYS[self._mode_combo.get_selected()]
+        if mode == "off":
+            self._run_av(["off"], "已关闭 USB-C 影音外设模式")
+            return
+        cam = CAM_KEYS[self._cam_combo.get_selected()]
+        args = [mode, "--cam", cam]
+        if not self._mic_sw.get_active():
+            args.append("--no-mic")
+        label = {"audio": "无损四扬声器声卡", "webcam": "13MP 免驱摄像头", "conference": "全能视频会议底座"}[mode]
+        self._run_av(args, f"已开启 USB-C {label}（插进电脑免驱即用）")
+
+    def _on_mode_changed(self, *_):
+        if self._syncing:
+            return
+        self._apply_current_selection()
+
+    def _on_opt_changed(self, *_):
+        if self._syncing:
+            return
+        if self._state.get("active"):
+            self._apply_current_selection()
+
+    def _on_autofocus(self, *_):
+        self._set_busy(True)
+        def worker():
+            ok, out, err = run([CAM_FOCUS_BIN, "auto"], timeout=15)
+            def done():
+                self._set_busy(False)
+                self._toast(f"后置对焦完成：{out.splitlines()[-1]}" if (ok and out) else f"对焦失败：{err or '请确认相机可用'}")
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class UsbAvDockApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.UsbAvDock", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or UsbAvDockWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(UsbAvDockApp().run(sys.argv))

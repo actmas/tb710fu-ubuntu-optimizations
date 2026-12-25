@@ -113,12 +113,16 @@ if [[ -f /etc/udev/rules.d/80-tb710fu-mtp.rules ]]; then
 fi
 systemctl reset-failed 'tb710fu-mtp@*.service' 2>/dev/null || true
 
-echo "=== [3/6] Reduce sensor recovery timer frequency & fix NM Wi-Fi priority ==="
+echo "=== [3/6] Reduce sensor recovery timer frequency (Wave 18 OnBootSec fix) & fix NM Wi-Fi priority ==="
 if systemctl list-unit-files tb-sensor-recover.timer --no-legend 2>/dev/null | grep -q tb-sensor-recover; then
   install -d -m 0755 /etc/systemd/system/tb-sensor-recover.timer.d
   cat <<'EOF' > /etc/systemd/system/tb-sensor-recover.timer.d/10-less-frequent.conf
 [Timer]
+# Clearing any monotonic timer resets the entire monotonic list in systemd;
+# explicitly re-declare OnBootSec=90s so the timer never gets stuck in SubState=elapsed.
+OnBootSec=
 OnUnitActiveSec=
+OnBootSec=90s
 OnUnitActiveSec=10min
 EOF
 fi
@@ -127,12 +131,16 @@ if [[ -f /etc/NetworkManager/conf.d/90-tb710fu-wifi-powersave.conf ]]; then
   systemctl reload NetworkManager 2>/dev/null || nmcli general reload 2>/dev/null || true
 fi
 
-echo "=== [4/6] Configure 6 GiB lzo-rle ZRAM, THP madvise, UFS I/O & earlyoom ==="
+echo "=== [4/6] Configure 6 GiB ZRAM (zstd if available, else lzo-rle), THP madvise, UFS I/O, UPower 3% PowerOff & AC-only maintenance ==="
+ZRAM_ALG="lzo-rle"
+if grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null || modinfo zram 2>/dev/null | grep -q updates; then
+  ZRAM_ALG="zstd"
+fi
 install -d -m 0755 /etc/systemd/zram-generator.conf.d
-cat <<'EOF' > /etc/systemd/zram-generator.conf.d/70-tb710fu-zram6g.conf
+cat <<EOF > /etc/systemd/zram-generator.conf.d/90-tb710fu-zstd.conf
 [zram0]
 zram-size = 6144
-compression-algorithm = lzo-rle
+compression-algorithm = ${ZRAM_ALG}
 swap-priority = 100
 EOF
 
@@ -140,17 +148,52 @@ install -d -m 0755 /etc/tmpfiles.d
 cat <<'EOF' > /etc/tmpfiles.d/90-tb710fu-thp.conf
 w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
 EOF
+cat <<'EOF' > /etc/tmpfiles.d/92-tb710fu-ufs-io.conf
+w /sys/block/sda/queue/scheduler - - - - none
+w /sys/block/sda/queue/read_ahead_kb - - - - 256
+w /sys/block/sda/queue/add_random - - - - 0
+EOF
 [[ -w /sys/kernel/mm/transparent_hugepage/enabled ]] && echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
 
 install -d -m 0755 /etc/udev/rules.d
 cat <<'EOF' > /etc/udev/rules.d/60-tb710fu-ufs-io.rules
-ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/read_ahead_kb}="256"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="256", ATTR{queue/add_random}="0"
 EOF
-[[ -w /sys/block/sda/queue/read_ahead_kb ]] && echo 256 > /sys/block/sda/queue/read_ahead_kb
+[[ -w /sys/block/sda/queue/scheduler ]] && echo none > /sys/block/sda/queue/scheduler 2>/dev/null || true
+[[ -w /sys/block/sda/queue/read_ahead_kb ]] && echo 256 > /sys/block/sda/queue/read_ahead_kb 2>/dev/null || true
+[[ -w /sys/block/sda/queue/add_random ]] && echo 0 > /sys/block/sda/queue/add_random 2>/dev/null || true
+
+# Stage 15: ZRAM-only tablet cannot HybridSleep -> clean PowerOff at 3% protects ext4
+install -d -m 0755 /etc/UPower/UPower.conf.d
+cat <<'EOF' > /etc/UPower/UPower.conf.d/20-tb710fu-critical-poweroff.conf
+[UPower]
+CriticalPowerAction=PowerOff
+PercentageAction=3.0
+EOF
+
+# Stage 15: Gate heavy maintenance tasks to AC power only
+for svc in fstrim.service dpkg-db-backup.service update-notifier-download.service update-notifier-motd.service; do
+  if systemctl list-unit-files "$svc" --no-legend 2>/dev/null | grep -q "$svc"; then
+    install -d -m 0755 "/etc/systemd/system/${svc}.d"
+    cat <<'EOF' > "/etc/systemd/system/${svc}.d/20-tb710fu-ac-only.conf"
+[Unit]
+ConditionACPower=true
+EOF
+  fi
+done
+
+# Stage 16: Add desktop user to @pipewire group for native RTPRIO=88 (fixes 50s RTKit stall)
+TARGET_USER="${SUDO_USER:-}"
+if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
+  TARGET_USER="$(awk -F: '$3>=1000 && $3<60000 {print $1; exit}' /etc/passwd)"
+fi
+if getent group pipewire >/dev/null 2>&1 && [[ -n "$TARGET_USER" ]]; then
+  usermod -aG pipewire "$TARGET_USER" 2>/dev/null || true
+fi
 
 if ! command -v earlyoom >/dev/null 2>&1; then
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y earlyoom
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade earlyoom
   apt-get clean
 fi
 systemctl enable --now earlyoom.service

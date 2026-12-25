@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""常驻持住环境光 + 加速度计的 claim（TB710FU, Stage 8 纯连接零唤醒版）。
+
+Stage 8 优化：
+  * 彻底移除 Gio.DBusProxy，直接通过裸 Gio.DBusConnection.call_sync() 调用
+    Properties.Get / ClaimLight / ClaimAccelerometer。
+  * 实测消除 Stage 7 中 DBusProxy 残留的 12/s gdbus 线程唤醒，将主线程与 gdbus
+    线程空闲上下文切换同时压至字面 0.0/s，同时 100% 保持 SensorProxy claim 存活。
+"""
+
+import signal
+import sys
+
+import gi
+
+gi.require_version('Gio', '2.0')
+
+from gi.repository import Gio, GLib
+
+NAME = 'net.hadess.SensorProxy'
+PATH = '/net/hadess/SensorProxy'
+IFACE = 'net.hadess.SensorProxy'
+ADDRESS = 'unix:path=/run/dbus/system_bus_socket'
+
+FIRST_DELAY_S = 6         # 等 iio-sensor-proxy / DSP 把传感器注册好
+RETRY_S = 3
+MAX_ATTEMPTS = 20         # 约一分钟
+
+state = {
+    'attempts': 0,
+    'conn': None,
+    'done': False,
+}
+
+
+def has_props(conn):
+    """通过裸 D-Bus 连接显式读取 HasAmbientLight / HasAccelerometer。"""
+    result = {}
+    for name in ('HasAmbientLight', 'HasAccelerometer'):
+        try:
+            reply = conn.call_sync(
+                NAME, PATH,
+                'org.freedesktop.DBus.Properties', 'Get',
+                GLib.Variant('(ss)', [IFACE, name]),
+                None, Gio.DBusCallFlags.NONE, 2000, None)
+            value = reply.unpack()[0]
+            if isinstance(value, GLib.Variant):
+                value = value.unpack()
+            result[name] = bool(value)
+        except Exception:
+            result[name] = False
+    return result
+
+
+def make_claim_conn():
+    """新私密 D-Bus 连接（不建 DBusProxy，零信号订阅）：claim 按发送方记，重试必须换连接。"""
+    return Gio.DBusConnection.new_for_address_sync(
+        ADDRESS,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+        Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None, None)
+
+
+def drop_claim():
+    if state['conn'] is not None:
+        try:
+            state['conn'].close_sync(None)
+        except Exception:
+            pass
+    state.update(conn=None, done=False)
+
+
+def claim_round():
+    """返回 True 表示两个 claim 都成功且传感器都存在。"""
+    conn = make_claim_conn()
+    props = has_props(conn)
+    ok = True
+    for method, prop in (('ClaimLight', 'HasAmbientLight'),
+                         ('ClaimAccelerometer', 'HasAccelerometer')):
+        if not props.get(prop):
+            ok = False
+            continue
+        try:
+            conn.call_sync(NAME, PATH, IFACE, method, None, None,
+                           Gio.DBusCallFlags.NONE, 3000, None)
+        except Exception as error:
+            print('tb-als-claim: %s 失败: %s' % (method, error), flush=True)
+            ok = False
+    if ok:
+        state.update(conn=conn, done=True)
+        print('tb-als-claim: light+accelerometer claimed (attempt %d, bare-conn 0-wakeup)'
+              % state['attempts'], flush=True)
+        return True
+    print('tb-als-claim: sensors not ready (light=%s accel=%s)'
+          % (props.get('HasAmbientLight'), props.get('HasAccelerometer')),
+          flush=True)
+    try:
+        conn.close_sync(None)
+    except Exception:
+        pass
+    return False
+
+
+def tick():
+    if state['done']:
+        return GLib.SOURCE_REMOVE
+
+    state['attempts'] += 1
+    try:
+        if claim_round():
+            return GLib.SOURCE_REMOVE
+    except Exception as error:
+        print('tb-als-claim: claim failed: %s' % error, flush=True)
+
+    if state['attempts'] >= MAX_ATTEMPTS:
+        print('tb-als-claim: giving up after %d attempts' % state['attempts'],
+              flush=True)
+        return GLib.SOURCE_REMOVE
+
+    GLib.timeout_add_seconds(RETRY_S, tick)
+    return GLib.SOURCE_REMOVE
+
+
+def on_appeared(connection, name, owner):
+    print('tb-als-claim: %s appeared (%s)' % (name, owner), flush=True)
+    drop_claim()
+    state['attempts'] = 0
+    GLib.timeout_add_seconds(FIRST_DELAY_S, tick)
+
+
+def on_vanished(connection, name):
+    print('tb-als-claim: %s vanished' % name, flush=True)
+    drop_claim()
+
+
+def main():
+    loop = GLib.MainLoop()
+
+    def _stop(*_unused):
+        drop_claim()
+        loop.quit()
+        return False
+
+    try:
+        gi.require_version('GLibUnix', '2.0')
+        from gi.repository import GLibUnix
+    except (ValueError, ImportError):
+        GLibUnix = None
+    add_signal = GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        add_signal(GLib.PRIORITY_DEFAULT, sig, _stop)
+
+    Gio.bus_watch_name(Gio.BusType.SYSTEM, NAME,
+                       Gio.BusNameWatcherFlags.NONE,
+                       on_appeared, on_vanished)
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        drop_claim()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

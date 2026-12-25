@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# TB710FU WCN7850 Hardware Wake-on-WLAN (Magic Packet) Controller
+set -euo pipefail
+
+PHY="${TB_WOWLAN_PHY:-phy0}"
+IFACE="${TB_WOWLAN_IFACE:-wlp1s0}"
+CMD="${1:-status}"
+
+case "$CMD" in
+    status)
+        MAC="$(cat "/sys/class/net/${IFACE}/address" 2>/dev/null || echo unknown)"
+        echo "Interface: ${IFACE} (${PHY}) | Wake MAC: ${MAC}"
+        iw phy "$PHY" wowlan show 2>&1 || true
+        ;;
+    on|enable)
+        [[ "${EUID:-$(id -u)}" -eq 0 ]] || { echo "需要 sudo 权限: sudo tb-wowlan on" >&2; exit 1; }
+        # Wait up to 35s on cold boot for WCN7850 ath12k PCIe firmware to register phy0 & wlp1s0
+        for _ in $(seq 1 70); do
+            if [[ -d "/sys/class/ieee80211/${PHY}" && -d "/sys/class/net/${IFACE}" ]]; then
+                break
+            fi
+            sleep 0.5
+        done
+        if [[ ! -d "/sys/class/ieee80211/${PHY}" ]]; then
+            echo "ERROR: ${PHY} 未在 35s 内就绪" >&2
+            exit 1
+        fi
+        OK=0
+        for _ in 1 2 3 4 5; do
+            if iw phy "$PHY" wowlan enable magic-packet 2>/dev/null; then
+                OK=1
+                break
+            fi
+            sleep 1
+        done
+        if [[ "$OK" -ne 1 ]]; then
+            iw phy "$PHY" wowlan enable magic-packet
+        fi
+        echo "WoWLAN magic-packet enabled for ${IFACE} (MAC: $(cat "/sys/class/net/${IFACE}/address" 2>/dev/null || echo unknown))"
+        iw phy "$PHY" wowlan show
+        ;;
+    off|disable)
+        [[ "${EUID:-$(id -u)}" -eq 0 ]] || { echo "需要 sudo 权限: sudo tb-wowlan off" >&2; exit 1; }
+        iw phy "$PHY" wowlan disable
+        echo "WoWLAN disabled for ${PHY}"
+        iw phy "$PHY" wowlan show
+        ;;
+    *)
+        echo "Usage: tb-wowlan [status | on | off]" >&2
+        exit 2
+        ;;
+esac

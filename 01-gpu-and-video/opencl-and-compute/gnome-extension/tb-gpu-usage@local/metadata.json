@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-gpu-usage@local",
+  "name": "TB710FU Adreno GPU Usage",
+  "description": "Show real-time Qualcomm Adreno (msm) GPU utilization percentage, frequency, UMA memory, temperature, and top GPU processes in the top bar.",
+  "shell-version": ["48", "49", "50", "51"],
+  "version": 1
+}

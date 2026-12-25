@@ -1,0 +1,46 @@
+.tb-gpu-panel-box {
+    spacing: 5px;
+    padding: 0 4px;
+}
+
+.tb-gpu-panel-icon {
+    icon-size: 14px;
+}
+
+.tb-gpu-panel-label {
+    font-feature-settings: "tnum";
+}
+
+.tb-gpu-low {
+    color: inherit;
+}
+
+.tb-gpu-mid {
+    color: #f5c211;
+}
+
+.tb-gpu-high {
+    color: #ff6b6b;
+}
+
+.tb-gpu-menu-title {
+    font-weight: 700;
+}
+
+.tb-gpu-menu-key {
+    color: rgba(255, 255, 255, 0.72);
+    min-width: 82px;
+}
+
+.tb-gpu-menu-val {
+    font-feature-settings: "tnum";
+}
+
+.tb-gpu-proc-name {
+    min-width: 140px;
+}
+
+.tb-gpu-proc-stat {
+    font-feature-settings: "tnum";
+    color: rgba(255, 255, 255, 0.85);
+}

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""TB710FU Rear Camera (OV13B10) VCM Focus Controller + One-Shot Contrast Autofocus."""
+import sys
+import time
+from pathlib import Path
+
+FOCUS_PATH = Path("/sys/module/tb_focus_manual/parameters/position")
+REAR_CAM = "/base/soc@0/cci@ac15000/i2c-bus@1/camera@36"
+PRESETS = {
+    "macro": ("近距微距 (15cm)", 180),
+    "doc": ("文档扫描 (35cm)", 420),
+    "portrait": ("人像中距 (1m)", 580),
+    "normal": ("日常默认 (2m)", 700),
+    "far": ("远景无穷远", 920),
+}
+
+
+def read_pos() -> int:
+    return int(FOCUS_PATH.read_text().strip())
+
+
+def write_pos(val: int) -> int:
+    val = max(0, min(1023, int(val)))
+    FOCUS_PATH.write_text(f"{val}\n")
+    return read_pos()
+
+
+def contrast_autofocus(progress_cb=None) -> tuple[int, float]:
+    """Two-stage coarse-to-fine contrast-detection autofocus using libcamerasrc + OpenCV."""
+    import cv2
+    import numpy as np
+    import gi
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+
+    Gst.init(None)
+    pipe_str = (
+        f'libcamerasrc camera-name="{REAR_CAM}" ! '
+        "video/x-raw,width=640,height=480 ! "
+        "videoconvert ! video/x-raw,format=GRAY8 ! "
+        "appsink name=sink emit-signals=false drop=true max-buffers=1 sync=false"
+    )
+    pipeline = Gst.parse_launch(pipe_str)
+    sink = pipeline.get_by_name("sink")
+    if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        raise RuntimeError("无法打开后置摄像头（可能正被其他相机应用占用）")
+
+    def sample_sharpness() -> float:
+        # Discard 2 buffered frames so VCM settles (~60-100ms), then measure center ROI Laplacian variance
+        best_frame = None
+        for _ in range(3):
+            sample = sink.emit("try-pull-sample", int(1.5 * Gst.SECOND))
+            if sample is None:
+                continue
+            best_frame = sample
+        if best_frame is None:
+            raise RuntimeError("未能从后置摄像头读取画面帧")
+        buf = best_frame.get_buffer()
+        caps = best_frame.get_caps().get_structure(0)
+        w, h = caps.get_int("width")[1], caps.get_int("height")[1]
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return 0.0
+        try:
+            img = np.frombuffer(mapinfo.data, dtype=np.uint8).reshape((h, w))
+            # Center 50% ROI to focus on main subject
+            y0, y1 = h // 4, (h * 3) // 4
+            x0, x1 = w // 4, (w * 3) // 4
+            roi = img[y0:y1, x0:x1]
+            return float(cv2.Laplacian(roi, cv2.CV_64F).var())
+        finally:
+            buf.unmap(mapinfo)
+
+    try:
+        # Warm-up AE/AWB briefly (3 frames)
+        for _ in range(3):
+            sink.emit("try-pull-sample", int(1.5 * Gst.SECOND))
+
+        # Stage 1: Coarse sweep across full VCM range
+        coarse_pts = [160, 300, 440, 580, 720, 860, 960]
+        best_pos, best_score = 700, -1.0
+        for pos in coarse_pts:
+            write_pos(pos)
+            time.sleep(0.06)
+            score = sample_sharpness()
+            if progress_cb:
+                progress_cb(pos, score)
+            if score > best_score:
+                best_score, best_pos = score, pos
+
+        # Stage 2: Fine sweep around coarse peak (+/- 100 step 25)
+        lo = max(80, best_pos - 100)
+        hi = min(1000, best_pos + 100)
+        for pos in range(lo, hi + 1, 25):
+            if pos in coarse_pts:
+                continue
+            write_pos(pos)
+            time.sleep(0.05)
+            score = sample_sharpness()
+            if progress_cb:
+                progress_cb(pos, score)
+            if score > best_score:
+                best_score, best_pos = score, pos
+
+        actual = write_pos(best_pos)
+        return actual, best_score
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+
+
+def run_gui():
+    import threading
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+
+    win = Gtk.Window(title="TB710FU 后置主摄对焦控制 (手动 + AF)")
+    win.set_default_size(410, 230)
+    win.set_border_width(14)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    win.add(box)
+
+    cur = read_pos() if FOCUS_PATH.exists() else 700
+    lbl = Gtk.Label(label=f"当前音圈马达焦距位置: {cur} / 1023")
+    box.pack_start(lbl, False, False, 0)
+
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1023, 5)
+    scale.set_value(cur)
+    scale.set_digits(0)
+    box.pack_start(scale, False, False, 0)
+
+    def on_change(w):
+        v = int(w.get_value())
+        try:
+            actual = write_pos(v)
+            lbl.set_text(f"当前音圈马达焦距位置: {actual} / 1023")
+        except OSError as exc:
+            lbl.set_text(f"写入失败: {exc}")
+
+    scale.connect("value-changed", on_change)
+
+    btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.pack_start(btn_box, False, False, 4)
+    for key, (title, val) in PRESETS.items():
+        b = Gtk.Button(label=title.split()[0])
+        b.set_tooltip_text(f"{title} ({val})")
+        b.connect("clicked", lambda _w, v=val: scale.set_value(v))
+        btn_box.pack_start(b, True, True, 0)
+
+    af_btn = Gtk.Button(label="一键自动对焦 (Contrast AF)")
+    box.pack_start(af_btn, False, False, 4)
+
+    def on_af(_w):
+        af_btn.set_sensitive(False)
+        lbl.set_text("正在自动扫焦（请保持画面稳定约 1.5 秒）…")
+
+        def worker():
+            try:
+                pos, score = contrast_autofocus(
+                    lambda p, s: GLib.idle_add(lbl.set_text, f"扫焦中: 位置 {p} · 清晰度 {s:.1f}")
+                )
+                GLib.idle_add(scale.set_value, pos)
+                GLib.idle_add(lbl.set_text, f"自动对焦完成: 位置 {pos} / 1023（清晰度 {score:.1f}）")
+            except Exception as exc:
+                GLib.idle_add(lbl.set_text, f"自动对焦失败: {exc}")
+            finally:
+                GLib.idle_add(af_btn.set_sensitive, True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    af_btn.connect("clicked", on_af)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+def main():
+    if not FOCUS_PATH.exists():
+        print(f"ERROR: {FOCUS_PATH} not found (is tb710fu-camera-focus.service active?)", file=sys.stderr)
+        sys.exit(1)
+    args = sys.argv[1:]
+    if not args:
+        run_gui()
+        return
+    cmd = args[0].lower()
+    if cmd in ("get", "status"):
+        print(read_pos())
+    elif cmd in ("auto", "af"):
+        pos, score = contrast_autofocus(lambda p, s: print(f"  sweep pos={p:4d} sharpness={s:7.1f}", flush=True))
+        print(f"AF locked -> pos={pos} (sharpness={score:.1f})")
+    elif cmd in PRESETS:
+        actual = write_pos(PRESETS[cmd][1])
+        print(f"Focus -> {cmd} ({actual})")
+    elif cmd == "set" and len(args) >= 2:
+        actual = write_pos(int(args[1]))
+        print(f"Focus -> {actual}")
+    elif cmd.isdigit():
+        actual = write_pos(int(cmd))
+        print(f"Focus -> {actual}")
+    else:
+        print("Usage: tb-cam-focus [get | auto | set <0-1023> | macro | doc | portrait | normal | far]", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

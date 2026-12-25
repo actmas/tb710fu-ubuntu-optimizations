@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit & mock-sysfs verification suite for TB710FU Power V2.4.
+"""Offline unit & mock-sysfs verification suite for TB710FU Power V2.4 / V2.5.
 
 Runs 100% in temporary directories without modifying any live system state.
 """
@@ -64,7 +64,15 @@ class TestPowerDaemonV24(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _make_daemon(self, on_battery=True, ac_online=False, bt_unblocked=True, bt_cfg=True):
+    def _make_daemon(
+        self,
+        on_battery=True,
+        ac_online=False,
+        bt_unblocked=True,
+        bt_cfg=True,
+        pw_speaker_cfg=False,
+        verify_aw_cfg=True,
+    ):
         cfg_file = self.root / "tb-powerd.conf"
         cfg_file.write_text(
             "[policy]\n"
@@ -74,16 +82,24 @@ class TestPowerDaemonV24(unittest.TestCase):
             "memory_sleep_mode = s2idle\n"
             "[standby]\n"
             f"bt_power_off_on_battery_suspend = {'true' if bt_cfg else 'false'}\n"
+            f"quiesce_pipewire_speaker_on_suspend = {'true' if pw_speaker_cfg else 'false'}\n"
+            f"verify_aw882xx_on_resume = {'true' if verify_aw_cfg else 'false'}\n"
             "collapse_soundwire_audio = true\n"
             "mask_mhi0_wakeup = true\n"
             "quiesce_adsp_sensors = true\n"
         )
         bus = FakeBus()
+        user_run_root = self.root / "run_user"
+        sysfs_root = self.root / "sys"
+        pcm0p_path = self.root / "proc/asound/card0/pcm0p/sub0/status"
         d = self.mod.TBPowerDaemon(
             dry_run=False,
             config_path=cfg_file,
             system_bus=bus,
             run_dir=self.root / "run",
+            user_run_root=user_run_root,
+            sysfs_root=sysfs_root,
+            pcm0p_status_path=pcm0p_path,
         )
         d.on_battery = lambda: on_battery
         d.ac_online = lambda: ac_online
@@ -213,6 +229,139 @@ class TestPowerDaemonV24(unittest.TestCase):
         self.assertEqual(popen_calls[0][3:], ["tb-bt-restore", "1", "AA:BB:CC:DD:EE:01"])
         d._release_sleep_delay_fd()
 
+    def _write_mock_aw882xx(self, sysfs_root: Path, reg_map: dict):
+        for addr, (r01, r04) in reg_map.items():
+            p = sysfs_root / "bus/i2c/devices" / addr / "reg"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"reg:0x00=0x2308\nreg:0x01=0x{r01:04x}\nreg:0x04=0x{r04:04x}\n")
+
+    def test_v25_speaker_quiesce_and_rapid_resleep_preserves_audio_state(self):
+        d, _bus, _st = self._make_daemon(
+            on_battery=True, ac_online=False, bt_unblocked=False, pw_speaker_cfg=True
+        )
+        d._acquire_sleep_delay_fd()
+        # Mock user 1000 pulse socket, running pcm0p, and 4 active AW882xx amps
+        sock = d.user_run_root / "1000/pulse/native"
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        sock.write_text("")
+        d.pcm0p_status_path.parent.mkdir(parents=True, exist_ok=True)
+        d.pcm0p_status_path.write_text("state: RUNNING\n")
+        self._write_mock_aw882xx(
+            d.sysfs_root,
+            {a: (0x0211, 0x7250) for a in ("0-0034", "0-0035", "0-0036", "0-0037")},
+        )
+        sink_state = {"val": "IDLE"}
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if len(cmd) >= 4 and cmd[1:4] == ["list", "short", "sinks"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout=f"68\t{self.mod.SPEAKER_SINK_NAME}\tPipeWire\ts16le 2ch 48000Hz\t{sink_state['val']}\n",
+                )
+            if len(cmd) >= 4 and cmd[1] == "suspend-sink" and cmd[3] == "1":
+                sink_state["val"] = "SUSPENDED"
+                d.pcm0p_status_path.write_text("closed\n")
+                self._write_mock_aw882xx(
+                    d.sysfs_root,
+                    {a: (0x0000, 0xD353) for a in ("0-0034", "0-0035", "0-0036", "0-0037")},
+                )
+                return mock.Mock(returncode=0, stdout="")
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            d.on_prepare_for_sleep(None, None, None, None, None, FakeVariant((True,)))
+
+        self.assertIsNone(d.sleep_delay_fd)
+        self.assertEqual(sink_state["val"], "SUSPENDED")
+        self.assertEqual(d.pcm0p_status_path.read_text().strip(), "closed")
+        self.assertTrue(d.audio_resume_state_file.is_file())
+        saved = json.loads(d.audio_resume_state_file.read_text())
+        self.assertEqual(saved["uids"], [1000])
+        self.assertEqual(saved["sink"], self.mod.SPEAKER_SINK_NAME)
+
+        # Brief wake (<2s) then immediate re-sleep: must preserve audio-resume-state.json
+        with mock.patch.object(self.mod.GLib, "timeout_add_seconds", return_value=77):
+            d.on_prepare_for_sleep(None, None, None, None, None, FakeVariant((False,)))
+        with mock.patch.object(self.mod.GLib, "source_remove") as mock_rm, \
+             mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            d.on_prepare_for_sleep(None, None, None, None, None, FakeVariant((True,)))
+            mock_rm.assert_called_once_with(77)
+        self.assertTrue(d.audio_resume_state_file.is_file())
+
+        # Final wake launches --restore-speaker asynchronously without removing state file early
+        popen_calls = []
+        with mock.patch.object(self.mod.GLib, "timeout_add_seconds", return_value=78):
+            d.on_prepare_for_sleep(None, None, None, None, None, FakeVariant((False,)))
+        with mock.patch.object(self.mod.subprocess, "Popen", side_effect=lambda cmd, **kw: popen_calls.append(cmd) or mock.Mock()):
+            d._finish_resume()
+        self.assertEqual(len(popen_calls), 1)
+        self.assertIn("--restore-speaker", popen_calls[0])
+        self.assertIn(str(d.audio_resume_state_file), popen_calls[0])
+        d._release_sleep_delay_fd()
+
+    def test_v25_restore_speaker_primes_and_heals_unlocked_aw882xx(self):
+        user_run = self.root / "run_user"
+        sock = user_run / "1000/pulse/native"
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        sock.write_text("")
+        pcm_path = self.root / "proc/asound/card0/pcm0p/sub0/status"
+        pcm_path.parent.mkdir(parents=True, exist_ok=True)
+        pcm_path.write_text("closed\n")
+        sysfs = self.root / "sys"
+        self._write_mock_aw882xx(
+            sysfs,
+            {a: (0x0000, 0xD353) for a in ("0-0034", "0-0035", "0-0036", "0-0037")},
+        )
+        state_file = self.root / "run/audio-resume-state.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"uids": [1000], "sink": self.mod.SPEAKER_SINK_NAME, "ts": 1.0}))
+
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(cmd)
+            if "pacat" in cmd[0]:
+                # Simulate pcm0p opening, but amp 1 (0-0035) intermittently fails PLL lock!
+                pcm_path.write_text("state: RUNNING\n")
+                self._write_mock_aw882xx(
+                    sysfs,
+                    {
+                        "0-0034": (0x0211, 0x7250),
+                        "0-0035": (0x0000, 0xD353),
+                        "0-0036": (0x0211, 0x7250),
+                        "0-0037": (0x0211, 0x7250),
+                    },
+                )
+                return mock.Mock(returncode=0, stdout=b"")
+            if "amixer" in cmd[0] and "name=aw_dev_1_switch" in cmd and cmd[-1] == "1":
+                # Self-heal locks 0-0035!
+                self._write_mock_aw882xx(sysfs, {"0-0035": (0x0211, 0x7250)})
+                return mock.Mock(returncode=0, stdout="")
+            return mock.Mock(returncode=0, stdout="")
+
+        summary = self.mod.restore_speaker_from_state(
+            state_file=state_file,
+            pcm0p_status_path=pcm_path,
+            sysfs_root=sysfs,
+            user_run_root=user_run,
+            verify_aw882xx=True,
+            pactl_bin="/usr/bin/pactl",
+            pacat_bin="/usr/bin/pacat",
+            amixer_bin="/usr/bin/amixer",
+            sleep_fn=lambda _s: None,
+            run_fn=fake_run,
+        )
+        self.assertTrue(summary["restored"])
+        self.assertEqual(summary["pcm0p"], "RUNNING")
+        self.assertEqual(summary["aw882xx_locked"], 4)
+        self.assertEqual(summary["aw882xx_total"], 4)
+        self.assertEqual(summary["healed"], 1)
+        self.assertFalse(state_file.exists())
+        self.assertTrue(any("name=aw_dev_1_switch" in c and c[-1] == "0" for c in cmds))
+        self.assertTrue(any("name=aw_dev_1_switch" in c and c[-1] == "1" for c in cmds))
+
 
 class TestSleepHookV24(unittest.TestCase):
     def setUp(self):
@@ -280,6 +429,11 @@ class TestSleepHookV24(unittest.TestCase):
         self._w(self.sysfs / "power/suspend_stats/fail", "0\n")
         self._w(self.proc / "sys/kernel/random/boot_id", "test-boot-id\n")
         self._w(self.proc / "asound/card0/pcm0p/sub0/status", "closed\n")
+        self._w(self.proc / "asound/card0/pcm1p/sub0/status", "closed\n")
+        self._w(self.proc / "asound/card0/pcm2c/sub0/status", "closed\n")
+        # 4x AW882xx amps (simulated powered down after tb-powerd pre-sleep speaker quiesce)
+        for addr in ("0-0034", "0-0035", "0-0036", "0-0037"):
+            self._w(self.sysfs / f"bus/i2c/devices/{addr}/reg", "reg:0x00=0x2308\nreg:0x01=0x0000\nreg:0x04=0xd353\n")
         # Mainline qcom_stats debugfs files (per-domain format verified in qcom_stats.ko)
         self._w(self.debugfs / "qcom_stats/aosd", "Count: 10\nAccumulated Duration: 192000000\nClient Votes: 0x0\n")
         self._w(self.debugfs / "qcom_stats/cxsd", "Count: 12\nAccumulated Duration: 288000000\nClient Votes: 0x0\n")
@@ -362,16 +516,31 @@ class TestSleepHookV24(unittest.TestCase):
         # Verify cycles.jsonl telemetry & qcom_stats delta
         rec = json.loads((self.log / "tb-power-v2-cycles.jsonl").read_text().strip())
         self.assertEqual(rec["pre"]["lpass_all_suspended"], "1")
+        self.assertEqual(rec["pre"]["lpass_collapse_mode"], "collapsed")
+        self.assertEqual(rec["pre"]["pcm0p_state"], "closed")
+        self.assertEqual(rec["pre"]["aw882xx_stopped"], 4)
+        self.assertEqual(rec["pre"]["aw882xx_total"], 4)
         self.assertTrue(rec["pre"]["bt_soft_blocked"])
         self.assertEqual(rec["metrics"]["qcom_stats_delta"]["aosd"]["count_delta"], 1)
         self.assertEqual(rec["metrics"]["qcom_stats_delta"]["aosd"]["dur_sec"], 20.0)
         self.assertEqual(rec["metrics"]["qcom_stats_delta"]["adsp"]["count_delta"], 5)
         self.assertEqual(rec["metrics"]["qcom_stats_delta"]["adsp"]["dur_sec"], 20.0)
 
-    def test_pcm_running_skips_soundwire_collapse(self):
+    def test_pcm0p_running_does_not_skip_soundwire_collapse(self):
+        # V2.5: card0/pcm0p is SECONDARY_TDM (independent of SoundWire/WCD9390),
+        # so even if pcm0p stays RUNNING, SoundWire collapse must still proceed.
         self._w(self.proc / "asound/card0/pcm0p/sub0/status", "state: RUNNING\n")
         r = subprocess.run([str(SLEEP_HOOK_PATH), "pre", "suspend"], env=self._env(), capture_output=True, text=True, check=True)
-        self.assertIn("skipped (ALSA PCM active)", r.stdout)
+        self.assertNotIn("skipped", r.stdout)
+        self.assertEqual((self.sysfs / "bus/soundwire/devices/sdw:2:0:0217:010e:00:4/power/control").read_text().strip(), "auto")
+        subprocess.run([str(SLEEP_HOOK_PATH), "post", "suspend"], env=self._env(), capture_output=True, text=True, check=True)
+        self.assertEqual((self.sysfs / "bus/soundwire/devices/sdw:2:0:0217:010e:00:4/power/control").read_text().strip(), "on")
+
+    def test_soundwire_pcm_running_skips_soundwire_collapse(self):
+        # pcm1p (RX_CODEC_DMA / DP) or pcm2c (TX_CODEC_DMA mic) still gates SoundWire collapse.
+        self._w(self.proc / "asound/card0/pcm1p/sub0/status", "state: RUNNING\n")
+        r = subprocess.run([str(SLEEP_HOOK_PATH), "pre", "suspend"], env=self._env(), capture_output=True, text=True, check=True)
+        self.assertIn("skipped (SoundWire/codec ALSA PCM active)", r.stdout)
         self.assertEqual((self.sysfs / "bus/soundwire/devices/sdw:2:0:0217:010e:00:4/power/control").read_text().strip(), "on")
         subprocess.run([str(SLEEP_HOOK_PATH), "post", "suspend"], env=self._env(), capture_output=True, text=True, check=True)
 

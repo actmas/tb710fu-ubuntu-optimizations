@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 10: User-Space USB-C Audio/Video Dock Bridge (PipeWire UAC2 + GStreamer UVC).
+
+Orchestrates:
+  - Hardware USB gadget via sudo -n /usr/local/sbin/tb-usb-av-gadget <audio|webcam|conference|off>
+  - Ultra-low-latency PipeWire loopback (UAC2Gadget <-> tb710fu.effects 4-speaker EQ & tb710fu.aec.mic)
+  - GStreamer `uvcsink` 1080p/720p MJPEG stream from Front 13MP (GC13A2) or Rear 13MP (OV13B10)
+"""
+import argparse
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+GADGET_BIN = "/usr/local/sbin/tb-usb-av-gadget"
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "tb-usb-av"
+STATE_FILE = RUN_DIR / "bridge.json"
+LOG_UVC = RUN_DIR / "uvc.log"
+LOG_SPK = RUN_DIR / "loop_spk.log"
+LOG_MIC = RUN_DIR / "loop_mic.log"
+
+CAM_PATHS = {
+    "front": "/base/soc@0/cci@ac15000/i2c-bus@0/camera@39",
+    "rear": "/base/soc@0/cci@ac15000/i2c-bus@1/camera@36",
+    "macro": "/base/soc@0/cci@ac16000/i2c-bus@0/camera@37",
+}
+
+
+def run(cmd, timeout=15):
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_pid(pid: int):
+    if not pid_alive(pid):
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(15):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.08)
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def load_bridge() -> dict:
+    if STATE_FILE.is_file():
+        try:
+            d = json.loads(STATE_FILE.read_text())
+            if isinstance(d, dict):
+                return d
+        except (OSError, ValueError):
+            pass
+    return {"cam": "front", "mic": True, "spk_pid": 0, "mic_pid": 0, "uvc_pid": 0}
+
+
+def save_bridge(d: dict):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(STATE_FILE)
+
+
+def stop_bridges():
+    st = load_bridge()
+    for k in ("uvc_pid", "spk_pid", "mic_pid"):
+        kill_pid(int(st.get(k) or 0))
+        st[k] = 0
+    save_bridge(st)
+
+
+def gadget_status() -> dict:
+    if not Path(GADGET_BIN).is_file():
+        return {"installed": False, "active": False, "mode": "off", "udc": "", "usb_speed": "", "uac2_card": "", "uvc_dev": ""}
+    p = run([GADGET_BIN, "status"], timeout=5)
+    if p.returncode == 0 and p.stdout.strip():
+        try:
+            d = json.loads(p.stdout.strip())
+            d["installed"] = True
+            return d
+        except ValueError:
+            pass
+    return {"installed": True, "active": False, "mode": "off", "udc": "", "usb_speed": "", "uac2_card": "", "uvc_dev": ""}
+
+
+def find_uac2_pw_nodes(wait_s: float = 5.0) -> tuple[str, str]:
+    """Wait for PipeWire to expose UAC2Gadget input (host->tablet) and output (tablet->host) nodes."""
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        p = run(["pw-dump"], timeout=5)
+        if p.returncode == 0 and p.stdout:
+            try:
+                objs = json.loads(p.stdout)
+                in_node = ""
+                out_node = ""
+                for o in objs:
+                    props = o.get("info", {}).get("props", {})
+                    nname = str(props.get("node.name", ""))
+                    cname = str(props.get("alsa.card_name", ""))
+                    mcls = str(props.get("media.class", ""))
+                    if "uac2" in cname.lower() or "uac2" in nname.lower() or "a600000.usb" in nname.lower():
+                        if mcls == "Audio/Source" and not in_node:
+                            in_node = nname
+                        elif mcls == "Audio/Sink" and not out_node:
+                            out_node = nname
+                if in_node or out_node:
+                    return in_node, out_node
+            except ValueError:
+                pass
+        time.sleep(0.25)
+    return "", ""
+
+
+def pick_default_speaker_sink() -> str:
+    p = run(["pw-dump"], timeout=4)
+    if p.returncode == 0 and p.stdout and "tb710fu.effects" in p.stdout:
+        return "tb710fu.effects"
+    return "@DEFAULT_AUDIO_SINK@"
+
+
+def pick_default_mic_source() -> str:
+    p = run(["pw-dump"], timeout=4)
+    if p.returncode == 0 and p.stdout and "tb710fu.aec.mic" in p.stdout:
+        return "tb710fu.aec.mic"
+    return "@DEFAULT_AUDIO_SOURCE@"
+
+
+def start_audio_bridges(enable_mic: bool) -> tuple[int, int]:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    uac_in, uac_out = find_uac2_pw_nodes(5.0)
+    spk_pid = 0
+    mic_pid = 0
+    if uac_in:
+        spk_sink = pick_default_speaker_sink()
+        lf = LOG_SPK.open("w")
+        proc = subprocess.Popen(
+            [
+                "pw-loopback",
+                "-n", "tb710fu-usb-audio-in",
+                "-l", "15",
+                "-C", uac_in,
+                "-P", spk_sink,
+                "-i", '{ node.description = "USB-C 音频输入" }',
+                "-o", '{ node.description = "USB-C 四扬声器直通" }',
+            ],
+            stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        spk_pid = proc.pid
+    if enable_mic and uac_out:
+        mic_src = pick_default_mic_source()
+        lf = LOG_MIC.open("w")
+        proc = subprocess.Popen(
+            [
+                "pw-loopback",
+                "-n", "tb710fu-usb-mic-out",
+                "-l", "15",
+                "-C", mic_src,
+                "-P", uac_out,
+                "-i", '{ node.description = "TB710FU 降噪麦采集" }',
+                "-o", '{ node.description = "USB-C 麦克风输出" }',
+            ],
+            stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        mic_pid = proc.pid
+    return spk_pid, mic_pid
+
+
+def start_uvc_streamer(cam_key: str, uvc_dev: str) -> int:
+    if not uvc_dev:
+        return 0
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    cam_path = CAM_PATHS.get(cam_key, CAM_PATHS["front"])
+    lf = LOG_UVC.open("w")
+    # libcamerasrc -> 1080p/720p adaptive MJPEG -> uvcsink (auto-reads configfs & negotiates host caps)
+    cmd = [
+        "gst-launch-1.0", "-q",
+        "libcamerasrc", f"camera-name={cam_path}", "!",
+        "queue", "leaky=downstream", "max-size-buffers=2", "!",
+        "videoconvert", "!",
+        "videoscale", "!",
+        "videorate", "!",
+        "jpegenc", "quality=85", "!",
+        "queue", "leaky=downstream", "max-size-buffers=2", "!",
+        "uvcsink", f"v4l2sink::device={uvc_dev}",
+    ]
+    proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(0.8)
+    if proc.poll() is not None:
+        return 0
+    return proc.pid
+
+
+def full_status() -> dict:
+    g = gadget_status()
+    b = load_bridge()
+    spk_ok = pid_alive(int(b.get("spk_pid") or 0))
+    mic_ok = pid_alive(int(b.get("mic_pid") or 0))
+    uvc_ok = pid_alive(int(b.get("uvc_pid") or 0))
+    g["cam"] = b.get("cam", "front")
+    g["mic_enabled"] = bool(b.get("mic", True))
+    g["spk_bridge_alive"] = spk_ok
+    g["mic_bridge_alive"] = mic_ok
+    g["uvc_stream_alive"] = uvc_ok
+    g["has_uvcsink"] = bool(shutil.which("gst-launch-1.0"))
+    return g
+
+
+def cmd_start(mode: str, cam: str, mic: bool):
+    if not Path(GADGET_BIN).is_file():
+        sys.exit("ERROR: 尚未部署系统后端，请先执行 sudo bash opt_20261224_wave10/apply_wave10_system.sh")
+    stop_bridges()
+    p = run(["sudo", "-n", GADGET_BIN, mode], timeout=20)
+    if p.returncode != 0:
+        sys.exit(f"ERROR: 启动 USB-C 外设失败: {(p.stderr or p.stdout).strip()}")
+
+    g_now = gadget_status()
+    st = {"cam": cam, "mic": mic, "spk_pid": 0, "mic_pid": 0, "uvc_pid": 0}
+    if mode in ("audio", "conference"):
+        st["spk_pid"], st["mic_pid"] = start_audio_bridges(mic)
+    if mode in ("webcam", "conference"):
+        st["uvc_pid"] = start_uvc_streamer(cam, g_now.get("uvc_dev", ""))
+    save_bridge(st)
+    print(json.dumps(full_status(), ensure_ascii=False))
+
+
+def cmd_off():
+    stop_bridges()
+    if Path(GADGET_BIN).is_file():
+        run(["sudo", "-n", GADGET_BIN, "off"], timeout=15)
+    print(json.dumps(full_status(), ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TB710FU USB-C Plug-and-Play AV Dock (UAC2 + UVC)")
+    ap.add_argument("cmd", nargs="?", default="status", choices=["status", "audio", "webcam", "conference", "off"])
+    ap.add_argument("--cam", default="front", choices=["front", "rear", "macro"])
+    ap.add_argument("--no-mic", action="store_true", help="音频/会议模式下禁用平板麦克风送往电脑")
+    args = ap.parse_args()
+
+    if args.cmd == "status":
+        print(json.dumps(full_status(), ensure_ascii=False))
+    elif args.cmd == "off":
+        cmd_off()
+    else:
+        cmd_start(args.cmd, args.cam, not args.no_mic)
+
+
+if __name__ == "__main__":
+    main()

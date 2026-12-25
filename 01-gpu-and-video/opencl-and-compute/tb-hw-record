@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 11: SM8650 Iris VA-API Hardware Screen Recorder Studio (GTK4 + Libadwaita).
+
+Uses GNOME 50 Wayland ScreenCast Portal (org.freedesktop.portal.ScreenCast) + GStreamer
+Iris hardware encoder (`vah265enc` / `vah264enc`) + PipeWire system audio / WebRTC AEC mic,
+producing low-CPU, faststart MP4 recordings saved in ~/视频/录屏/.
+"""
+import argparse
+import datetime
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gst", "1.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gst, Gtk
+
+Gst.init(None)
+
+HOME = Path.home()
+OUT_DIR = HOME / "视频/录屏"
+PORTAL_DEST = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+SC_IFACE = "org.freedesktop.portal.ScreenCast"
+REQ_IFACE = "org.freedesktop.portal.Request"
+SES_IFACE = "org.freedesktop.portal.Session"
+
+CODEC_KEYS = ["hevc", "h264"]
+CODEC_LABELS = [
+    "HEVC / H.265 硬件编码（Iris VA-API · 推荐，体积小画质高）",
+    "H.264 硬件编码（Iris VA-API · 全平台通用最兼容）",
+]
+AUDIO_KEYS = ["system", "both", "mic", "none"]
+AUDIO_LABELS = [
+    "录制系统内录声音（平板正在播放的音视频）",
+    "同时录制系统内录 + WebRTC 降噪麦克风（讲解/会议）",
+    "仅录制 WebRTC 降噪麦克风",
+    "静音录屏（仅画面）",
+]
+BITRATE_KEYS = [12000, 18000, 28000]
+BITRATE_LABELS = [
+    "12 Mbps（轻量流畅 · 约 90 MB/分钟）",
+    "18 Mbps（高清推荐 · 约 135 MB/分钟）",
+    "28 Mbps（3.2K 极致画质 · 约 210 MB/分钟）",
+]
+
+
+def detect_pulse_source(preferred: str, fallback: str) -> str:
+    try:
+        p = subprocess.run(["pactl", "list", "short", "sources"], text=True, capture_output=True, timeout=3)
+        if p.returncode == 0:
+            names = [line.split("\t")[1] for line in p.stdout.splitlines() if "\t" in line]
+            if preferred in names:
+                return preferred
+            if fallback in names:
+                return fallback
+    except Exception:
+        pass
+    return preferred
+
+
+def build_pipeline_desc(
+    pw_fd: int,
+    node_id: int,
+    out_file: str,
+    codec: str = "hevc",
+    audio: str = "system",
+    bitrate_kbps: int = 18000,
+    test_mode: bool = False,
+) -> str:
+    if test_mode:
+        vsrc = "videotestsrc num-buffers=30 ! video/x-raw,width=1280,height=720,framerate=30/1"
+    else:
+        vsrc = f"pipewiresrc fd={pw_fd} path={node_id} do-timestamp=true keepalive-time=1000"
+
+    if codec == "h264":
+        venc = f"vah264enc bitrate={bitrate_kbps} key-int-max=60 ! h264parse"
+    else:
+        venc = f"vah265enc bitrate={bitrate_kbps} key-int-max=60 ! h265parse"
+
+    parts = [
+        f'mp4mux name=mux faststart=true ! filesink location="{out_file}"',
+        f"{vsrc} ! queue leaky=downstream max-size-buffers=4 ! videoconvert ! video/x-raw,format=NV12 ! {venc} ! queue ! mux.video_0",
+    ]
+
+    if test_mode:
+        if audio != "none":
+            parts.append(
+                "audiotestsrc num-buffers=45 ! audio/x-raw,channels=2,rate=48000 ! "
+                "audioconvert ! avenc_aac bitrate=192000 ! aacparse ! queue ! mux.audio_0"
+            )
+    else:
+        sys_src = detect_pulse_source("tb710fu.effects.monitor", "alsa_output.platform-sound.pro-output-0.monitor")
+        mic_src = detect_pulse_source("tb710fu.aec.mic", "alsa_input.platform-sound.pro-input-2")
+        if audio == "system":
+            parts.append(
+                f'pulsesrc device="{sys_src}" ! audio/x-raw,channels=2,rate=48000 ! '
+                "queue ! audioconvert ! audioresample ! avenc_aac bitrate=192000 ! aacparse ! queue ! mux.audio_0"
+            )
+        elif audio == "mic":
+            parts.append(
+                f'pulsesrc device="{mic_src}" ! audio/x-raw,channels=2,rate=48000 ! '
+                "queue ! audioconvert ! audioresample ! avenc_aac bitrate=192000 ! aacparse ! queue ! mux.audio_0"
+            )
+        elif audio == "both":
+            parts.append(
+                "audiomixer name=amix ! audio/x-raw,channels=2,rate=48000 ! "
+                "audioconvert ! avenc_aac bitrate=192000 ! aacparse ! queue ! mux.audio_0"
+            )
+            parts.append(
+                f'pulsesrc device="{sys_src}" ! audio/x-raw,channels=2,rate=48000 ! queue ! audioconvert ! audioresample ! amix.'
+            )
+            parts.append(
+                f'pulsesrc device="{mic_src}" ! audio/x-raw,channels=2,rate=48000 ! queue ! audioconvert ! audioresample ! amix.'
+            )
+    return " ".join(parts)
+
+
+def run_selftest() -> int:
+    """Headless 1-second hardware HEVC + AAC MP4 self-test."""
+    test_file = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "tb-hw-record-selftest.mp4"
+    test_file.unlink(missing_ok=True)
+    desc = build_pipeline_desc(0, 0, str(test_file), codec="hevc", audio="system", bitrate_kbps=8000, test_mode=True)
+    pipe = Gst.parse_launch(desc)
+    bus = pipe.get_bus()
+    pipe.set_state(Gst.State.PLAYING)
+    msg = bus.timed_pop_filtered(10 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    pipe.set_state(Gst.State.NULL)
+    if not msg or msg.type == Gst.MessageType.ERROR:
+        err = msg.parse_error()[0].message if msg else "timeout"
+        print(f"SELFTEST_FAIL: {err}", file=sys.stderr)
+        return 1
+    sz = test_file.stat().st_size if test_file.is_file() else 0
+    test_file.unlink(missing_ok=True)
+    if sz < 2048:
+        print(f"SELFTEST_FAIL: empty mp4 ({sz} bytes)", file=sys.stderr)
+        return 1
+    print(f"SELFTEST_OK: Iris VA-API HEVC + AAC MP4 encoded ({sz} bytes)")
+    return 0
+
+
+class HwRecordWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Iris 硬件录屏工作室")
+        self.set_default_size(620, 580)
+        self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._sender = self._bus.get_unique_name().lstrip(":").replace(".", "_")
+        self._recording = False
+        self._starting = False
+        self._pipeline = None
+        self._pw_fd = -1
+        self._session_handle = ""
+        self._out_path: Path | None = None
+        self._last_saved: Path | None = None
+        self._t0 = 0.0
+        self._tick_id = 0
+        self._sig_ids: list[int] = []
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        g_ctrl = Adw.PreferencesGroup(
+            title="SM8650 Iris 硬件录屏（零 CPU 软压 · 支持系统内录）",
+            description="通过原生 Wayland Portal 选区/全屏，调用高通 Iris VA-API 硬件 HEVC/H.264 编码直出 MP4",
+        )
+        self._status_row = Adw.ActionRow(
+            title="当前状态：待机就绪",
+            subtitle=f"录屏默认保存至 {OUT_DIR}",
+        )
+        self._rec_btn = Gtk.Button(label="开始硬件录屏")
+        self._rec_btn.add_css_class("suggested-action")
+        self._rec_btn.set_valign(Gtk.Align.CENTER)
+        self._rec_btn.connect("clicked", self._on_rec_clicked)
+        self._status_row.add_suffix(self._rec_btn)
+        g_ctrl.add(self._status_row)
+
+        self._files_row = Adw.ActionRow(
+            title="录屏文件管理",
+            subtitle="停止录屏后自动封装 faststart MP4（手机/电脑直接播放）",
+        )
+        self._play_btn = Gtk.Button(label="播放最新")
+        self._play_btn.set_valign(Gtk.Align.CENTER)
+        self._play_btn.set_sensitive(False)
+        self._play_btn.connect("clicked", self._on_play_last)
+        open_dir_btn = Gtk.Button(label="打开目录")
+        open_dir_btn.set_valign(Gtk.Align.CENTER)
+        open_dir_btn.connect("clicked", self._on_open_dir)
+        self._files_row.add_suffix(self._play_btn)
+        self._files_row.add_suffix(open_dir_btn)
+        g_ctrl.add(self._files_row)
+        page.add(g_ctrl)
+
+        g_opt = Adw.PreferencesGroup(title="硬件编码与音频参数")
+        self._codec_row = Adw.ComboRow(title="视频硬件编码器", model=Gtk.StringList.new(CODEC_LABELS))
+        g_opt.add(self._codec_row)
+
+        self._bitrate_row = Adw.ComboRow(title="目标码率", model=Gtk.StringList.new(BITRATE_LABELS))
+        self._bitrate_row.set_selected(1)
+        g_opt.add(self._bitrate_row)
+
+        self._audio_row = Adw.ComboRow(title="音频采集模式", model=Gtk.StringList.new(AUDIO_LABELS))
+        g_opt.add(self._audio_row)
+        page.add(g_opt)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.connect("close-request", self._on_close)
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _clear_signals(self):
+        for sid in self._sig_ids:
+            try:
+                self._bus.signal_unsubscribe(sid)
+            except Exception:
+                pass
+        self._sig_ids.clear()
+
+    def _close_portal_session(self):
+        if self._session_handle:
+            try:
+                self._bus.call_sync(
+                    PORTAL_DEST, self._session_handle, SES_IFACE, "Close",
+                    None, None, Gio.DBusCallFlags.NONE, 1000, None,
+                )
+            except Exception:
+                pass
+            self._session_handle = ""
+        if self._pw_fd >= 0:
+            try:
+                os.close(self._pw_fd)
+            except OSError:
+                pass
+            self._pw_fd = -1
+
+    def _set_controls_locked(self, locked: bool):
+        self._codec_row.set_sensitive(not locked)
+        self._bitrate_row.set_sensitive(not locked)
+        self._audio_row.set_sensitive(not locked)
+
+    def _on_rec_clicked(self, *_):
+        if self._starting:
+            return
+        if self._recording:
+            self._stop_recording()
+        else:
+            self._start_portal_flow()
+
+    def _portal_call(self, method: str, params: GLib.Variant, on_response):
+        token = f"tb_rec_{secrets.token_hex(6)}"
+        req_path = f"/org/freedesktop/portal/desktop/request/{self._sender}/{token}"
+        sid_holder = [0]
+
+        def _cb(_conn, _sender, _obj, _iface, _sig, val):
+            if sid_holder[0]:
+                try:
+                    self._bus.signal_unsubscribe(sid_holder[0])
+                except Exception:
+                    pass
+                if sid_holder[0] in self._sig_ids:
+                    self._sig_ids.remove(sid_holder[0])
+                sid_holder[0] = 0
+            resp, results = val.unpack()
+            on_response(resp, results)
+
+        sid = self._bus.signal_subscribe(
+            PORTAL_DEST, REQ_IFACE, "Response", req_path,
+            None, Gio.DBusSignalFlags.NONE, _cb,
+        )
+        sid_holder[0] = sid
+        self._sig_ids.append(sid)
+
+        # Inject handle_token into options dict (last element of params tuple)
+        try:
+            self._bus.call_sync(
+                PORTAL_DEST, PORTAL_PATH, SC_IFACE, method,
+                params(token), None, Gio.DBusCallFlags.NONE, 5000, None,
+            )
+        except Exception as exc:
+            self._fail_start(f"Portal {method} 失败：{exc}")
+
+    def _fail_start(self, msg: str):
+        self._starting = False
+        self._spinner.stop()
+        self._rec_btn.set_sensitive(True)
+        self._set_controls_locked(False)
+        self._clear_signals()
+        self._close_portal_session()
+        self._status_row.set_title("当前状态：待机就绪")
+        self._toast(msg)
+
+    def _start_portal_flow(self):
+        self._starting = True
+        self._spinner.start()
+        self._rec_btn.set_sensitive(False)
+        self._set_controls_locked(True)
+        self._status_row.set_title("正在请求屏幕共享权限…")
+        ses_token = f"tb_ses_{secrets.token_hex(6)}"
+
+        def on_created(resp, res):
+            if resp != 0:
+                self._fail_start("已取消创建录屏会话")
+                return
+            self._session_handle = str(res.get("session_handle", ""))
+            self._portal_call(
+                "SelectSources",
+                lambda tok: GLib.Variant(
+                    "(oa{sv})",
+                    (
+                        self._session_handle,
+                        {
+                            "handle_token": GLib.Variant("s", tok),
+                            "types": GLib.Variant("u", 3),        # Monitor (1) | Window (2)
+                            "multiple": GLib.Variant("b", False),
+                            "cursor_mode": GLib.Variant("u", 2),  # Embedded cursor
+                        },
+                    ),
+                ),
+                on_selected,
+            )
+
+        def on_selected(resp, _res):
+            if resp != 0:
+                self._fail_start("已取消选择屏幕/窗口")
+                return
+            self._status_row.set_title("请在系统弹窗中选择要录制的屏幕或窗口…")
+            self._portal_call(
+                "Start",
+                lambda tok: GLib.Variant(
+                    "(osa{sv})",
+                    (self._session_handle, "", {"handle_token": GLib.Variant("s", tok)}),
+                ),
+                on_started,
+            )
+
+        def on_started(resp, res):
+            if resp != 0:
+                self._fail_start("已取消录屏")
+                return
+            streams = res.get("streams") or []
+            if not streams:
+                self._fail_start("未获取到屏幕视频流")
+                return
+            node_id = int(streams[0][0])
+            try:
+                ret, fd_list = self._bus.call_with_unix_fd_list_sync(
+                    PORTAL_DEST, PORTAL_PATH, SC_IFACE, "OpenPipeWireRemote",
+                    GLib.Variant("(oa{sv})", (self._session_handle, {})),
+                    GLib.VariantType("(h)"),
+                    Gio.DBusCallFlags.NONE, 5000, None, None,
+                )
+                fd_idx = ret.unpack()[0]
+                self._pw_fd = fd_list.steal_fds()[fd_idx]
+            except Exception as exc:
+                self._fail_start(f"打开 PipeWire 远程流失败：{exc}")
+                return
+            self._launch_pipeline(node_id)
+
+        self._portal_call(
+            "CreateSession",
+            lambda tok: GLib.Variant(
+                "(a{sv})",
+                ({
+                    "handle_token": GLib.Variant("s", tok),
+                    "session_handle_token": GLib.Variant("s", ses_token),
+                },),
+            ),
+            on_created,
+        )
+
+    def _launch_pipeline(self, node_id: int):
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        codec = CODEC_KEYS[self._codec_row.get_selected()]
+        audio = AUDIO_KEYS[self._audio_row.get_selected()]
+        bitrate = BITRATE_KEYS[self._bitrate_row.get_selected()]
+        self._out_path = OUT_DIR / f"TB710FU_{ts}_{codec}.mp4"
+
+        desc = build_pipeline_desc(self._pw_fd, node_id, str(self._out_path), codec=codec, audio=audio, bitrate_kbps=bitrate)
+        try:
+            self._pipeline = Gst.parse_launch(desc)
+        except Exception as exc:
+            self._fail_start(f"构建 Iris 硬编管线失败：{exc}")
+            return
+
+        bus = self._pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_gst_error)
+        bus.connect("message::eos", self._on_gst_eos)
+
+        ret = self._pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            self._pipeline.set_state(Gst.State.NULL)
+            self._pipeline = None
+            self._fail_start("Iris 硬件编码器启动失败")
+            return
+
+        self._starting = False
+        self._recording = True
+        self._t0 = time.monotonic()
+        self._spinner.stop()
+        self._rec_btn.set_sensitive(True)
+        self._rec_btn.remove_css_class("suggested-action")
+        self._rec_btn.add_css_class("destructive-action")
+        self._rec_btn.set_label("停止并保存")
+        self._tick_id = GLib.timeout_add_seconds(1, self._on_rec_tick)
+        self._on_rec_tick()
+        self._toast(f"已开启 Iris {codec.upper()} 硬件录屏")
+
+    def _on_rec_tick(self):
+        if not self._recording:
+            self._tick_id = 0
+            return GLib.SOURCE_REMOVE
+        elapsed = int(time.monotonic() - self._t0)
+        mm, ss = divmod(elapsed, 60)
+        sz_mb = round(self._out_path.stat().st_size / (1024 * 1024), 1) if (self._out_path and self._out_path.is_file()) else 0.0
+        self._status_row.set_title(f"正在硬件录屏 · {mm:02d}:{ss:02d} · {sz_mb} MB")
+        self._status_row.set_subtitle(f"写入中：{self._out_path.name if self._out_path else ''}")
+        return GLib.SOURCE_CONTINUE
+
+    def _stop_recording(self):
+        if not self._recording or not self._pipeline:
+            return
+        self._recording = False
+        if self._tick_id:
+            GLib.source_remove(self._tick_id)
+            self._tick_id = 0
+        self._rec_btn.set_sensitive(False)
+        self._spinner.start()
+        self._status_row.set_title("正在封装 MP4 文件…")
+        self._pipeline.send_event(Gst.Event.new_eos())
+        GLib.timeout_add(4500, self._force_finalize_if_stuck)
+
+    def _force_finalize_if_stuck(self):
+        if self._pipeline is not None:
+            self._finalize_pipeline(saved=True)
+        return GLib.SOURCE_REMOVE
+
+    def _on_gst_eos(self, *_):
+        self._finalize_pipeline(saved=True)
+
+    def _on_gst_error(self, _bus, msg):
+        err, _dbg = msg.parse_error()
+        self._finalize_pipeline(saved=False, err_msg=err.message)
+
+    def _finalize_pipeline(self, saved: bool, err_msg: str = ""):
+        if self._pipeline is not None:
+            try:
+                self._pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self._pipeline = None
+        self._recording = False
+        self._starting = False
+        if self._tick_id:
+            GLib.source_remove(self._tick_id)
+            self._tick_id = 0
+        self._clear_signals()
+        self._close_portal_session()
+        self._spinner.stop()
+        self._rec_btn.set_sensitive(True)
+        self._rec_btn.remove_css_class("destructive-action")
+        self._rec_btn.add_css_class("suggested-action")
+        self._rec_btn.set_label("开始硬件录屏")
+        self._set_controls_locked(False)
+
+        if saved and self._out_path and self._out_path.is_file() and self._out_path.stat().st_size > 1024:
+            self._last_saved = self._out_path
+            sz_mb = round(self._out_path.stat().st_size / (1024 * 1024), 1)
+            self._status_row.set_title("当前状态：待机就绪")
+            self._status_row.set_subtitle(f"已保存：{self._out_path.name} ({sz_mb} MB)")
+            self._play_btn.set_sensitive(True)
+            self._toast(f"录屏已保存：{self._out_path.name} ({sz_mb} MB)")
+            subprocess.run([
+                "notify-send", "-i", "media-record-symbolic",
+                "Iris 硬件录屏已保存", f"{self._out_path.name} ({sz_mb} MB)",
+            ], stderr=subprocess.DEVNULL)
+        else:
+            self._status_row.set_title("当前状态：待机就绪")
+            self._toast(f"录屏中止：{err_msg or '未写入有效视频'}")
+
+    def _on_open_dir(self, *_):
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(OUT_DIR)], start_new_session=True)
+
+    def _on_play_last(self, *_):
+        if self._last_saved and self._last_saved.is_file():
+            subprocess.Popen(["xdg-open", str(self._last_saved)], start_new_session=True)
+
+    def _on_close(self, *_):
+        if self._recording:
+            self._stop_recording()
+        else:
+            self._clear_signals()
+            self._close_portal_session()
+        return False
+
+
+class HwRecordApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.HwRecordStudio", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or HwRecordWindow(self)
+        win.present()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TB710FU Iris VA-API Hardware Screen Recorder")
+    ap.add_argument("--selftest", action="store_true", help="运行 1 秒无头 HEVC+AAC 硬件编码自检")
+    args, rest = ap.parse_known_args()
+    if args.selftest:
+        return run_selftest()
+    return HwRecordApp().run([sys.argv[0]] + rest)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

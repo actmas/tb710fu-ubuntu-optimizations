@@ -9,7 +9,8 @@ Enhanced fork of [Vishram1123/gjs-osk](https://github.com/Vishram1123/gjs-osk) (
    - Scans `/sys/class/input/event*` typing capability bitmasks (`TYPING_MASK`) while filtering out virtual/uinput keyboards, touchscreens, mice, pens, and system buttons.
    - Detects the Lenovo Pogo keyboard (`17ef:61ba`, `input/lenovo_kb`) and respects `/run/tb710fu-pogo-fold-*/state`: suppresses automatic OSK pop-up when unfolded, and immediately re-enables OSK when folded back into tablet mode.
    - Supports manual override via the GNOME Quick Settings indicator toggle (`indicator-enabled`).
-3. **Landscape Merged / Split Toggle (`toggle-split.sh`)**: One-command switch between full-width merged keys (`layout=10, 86%`) and thumb-friendly split layout (`layout=12, 70%`).
+3. **Zero Idle Main-Thread Polling (Stage 11)**: Eliminates background `50ms/300ms` idle intervals and redundant Clutter relayouts when the OSK is closed (`23.3/s → 0/s` main-thread wakeups).
+4. **Landscape Merged / Split Toggle (`toggle-split.sh`)**: One-command switch between full-width merged keys (`layout=10, 86%`) and thumb-friendly split layout (`layout=12, 70%`).
 
 ## Install, Test & Rollback
 

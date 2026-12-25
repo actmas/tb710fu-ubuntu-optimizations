@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-wifi-ap@local",
+  "name": "TB710FU Wi-Fi 7 Dual-Channel Hotspot",
+  "description": "One-tap WCN7850 STA+AP dual-channel concurrent Wi-Fi 7/6 repeater hotspot with direct/TUN-inherit routing.",
+  "shell-version": ["48", "49", "50"],
+  "version": 1
+}

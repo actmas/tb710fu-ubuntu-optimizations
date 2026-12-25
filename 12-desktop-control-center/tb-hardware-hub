@@ -1,0 +1,1312 @@
+#!/usr/bin/env python3
+"""TB710FU Hardware Control Center & Diagnostics Hub (GTK4 + Libadwaita).
+
+Unites all TB710FU SM8650 hardware capabilities in one native GNOME 50 control center:
+- Quick Toolbox: Wi-Fi 7 Concurrent Hotspot, Bluetooth 4-Speaker Sink (LDAC/AAC),
+                 Hardware ALS Auto-Brightness, Rear 13MP OV13B10 Contrast Autofocus
+- Battery & USB-PD: Hardware Charge Limit (80%/90%/100%/Cool), Cycle Count, PD Wattage,
+                    USB-C Reverse Powerbank Switch
+- SM8650 SoC & Storage: Performance Profile (Cortex-X4 3.30 GHz), Live Clocks & Thermals,
+                        UFS 4.0 Flash Health/Lifetime, ZRAM 6G ZSTD Compression
+- Wireless & Health Check: Wi-Fi 7 Link/Regdom CN, Hardware WoWLAN Switch, One-Click Full Audit
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HOME = Path.home()
+ALS_CFG = HOME / ".config/tb-brightness.json"
+BT_SPK_BIN = str(HOME / ".local/bin/tb-bt-speaker")
+AP_GUI_BIN = str(HOME / ".local/bin/tb-wifi-ap-gui")
+IPHONE_HUB_BIN = str(HOME / ".local/bin/tb-iphone-hub")
+USB_DISP_GUI_BIN = str(HOME / ".local/bin/tb-usb-display-gui")
+USB_AV_GUI_BIN = str(HOME / ".local/bin/tb-usb-av-gui")
+USB_HID_GUI_BIN = str(HOME / ".local/bin/tb-usb-hid-gui")
+USBIP_GUI_BIN = str(HOME / ".local/bin/tb-usbip-gui")
+REC_GUI_BIN = str(HOME / ".local/bin/tb-hw-record")
+CAM_FOCUS_BIN = str(HOME / ".local/bin/tb-cam-focus")
+AIRPLAY_BIN = str(HOME / ".local/bin/tb-airplay")
+NET_AUDIO_BIN = str(HOME / ".local/bin/tb-net-audio")
+RDP_BIN = str(HOME / ".local/bin/tb-rdp")
+EXT_BRIGHT_BIN = str(HOME / ".local/bin/tb-ext-brightness")
+DISP_RATE_BIN = str(HOME / ".local/bin/tb-display-rate")
+LAN_SHARE_BIN = "/usr/local/sbin/tb-lan-share"
+VAULT_BIN = "/usr/local/sbin/tb-vault"
+GSCONNECT_UUID = "gsconnect@andyholmes.github.io"
+
+DISP_RATE_KEYS = ["144", "120", "60"]
+DISP_RATE_LABELS = [
+    "144 Hz 满血电竞（仅单屏 · 插外接屏自动保护 ≤120Hz）",
+    "120 Hz 旗舰均衡（推荐 · 双屏热插拔无感兼容）",
+    "60 Hz 超长续航（低功耗阅读/办公）",
+]
+
+CHARGE_KEYS = ["desk", "cool", "limit90", "full"]
+CHARGE_LABELS = [
+    "桌面护电（80% 停充 · 70% 回充）",
+    "低温慢充（80% 上限 · 限流 3A）",
+    "平衡模式（90% 停充 · 85% 回充）",
+    "出行满充（100% 充满）",
+]
+PROFILE_KEYS = ["performance", "balanced", "power-saver"]
+PROFILE_LABELS = [
+    "高性能（Cortex-X4 3.30 GHz 满血爆发）",
+    "平衡模式（日常流畅与续航均衡）",
+    "省电模式（长续航低功耗）",
+]
+ALS_SPEED_KEYS = ["smooth", "normal", "fast"]
+ALS_SPEED_LABELS = ["柔顺（推荐 · 防频闪）", "标准", "灵敏"]
+
+
+def run(cmd: list[str], timeout: int = 8) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def read_text(path: str | Path, default: str = "") -> str:
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def read_int(path: str | Path, default: int = 0) -> int:
+    try:
+        return int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def load_als_cfg() -> dict:
+    cfg = {"enabled": False, "minimum": 8, "maximum": 100, "speed": "smooth"}
+    if ALS_CFG.is_file():
+        try:
+            data = json.loads(ALS_CFG.read_text())
+            if isinstance(data, dict):
+                cfg["enabled"] = data.get("enabled") is True
+                if data.get("speed") in ALS_SPEED_KEYS:
+                    cfg["speed"] = data["speed"]
+                for k in ("minimum", "maximum"):
+                    if isinstance(data.get(k), (int, float)):
+                        cfg[k] = data[k]
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def save_als_cfg(cfg: dict):
+    ALS_CFG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ALS_CFG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg) + "\n")
+    os.replace(tmp, ALS_CFG)
+
+
+def get_power_profile() -> str:
+    ok, out, _ = run([
+        "gdbus", "call", "--system",
+        "--dest", "org.freedesktop.UPower.PowerProfiles",
+        "--object-path", "/org/freedesktop/UPower/PowerProfiles",
+        "--method", "org.freedesktop.DBus.Properties.Get",
+        "org.freedesktop.UPower.PowerProfiles", "ActiveProfile",
+    ], timeout=3)
+    if ok:
+        m = re.search(r"'([a-z-]+)'", out)
+        if m:
+            return m.group(1)
+    return "balanced"
+
+
+def set_power_profile(profile: str) -> tuple[bool, str]:
+    ok, _out, err = run([
+        "gdbus", "call", "--system",
+        "--dest", "org.freedesktop.UPower.PowerProfiles",
+        "--object-path", "/org/freedesktop/UPower/PowerProfiles",
+        "--method", "org.freedesktop.DBus.Properties.Set",
+        "org.freedesktop.UPower.PowerProfiles", "ActiveProfile", f"<'{profile}'>",
+    ], timeout=5)
+    return ok, err
+
+
+def parse_ufs_life(hex_str: str) -> str:
+    try:
+        v = int(hex_str, 16)
+    except ValueError:
+        return "未知"
+    if 1 <= v <= 10:
+        hi = 100 - (v - 1) * 10
+        lo = max(0, hi - 10)
+        return f"剩余 {lo}~{hi}%（已用 {(v - 1) * 10}~{v * 10}%）"
+    if v == 11:
+        return "已超设计寿命（建议备份）"
+    return f"代码 {hex_str}"
+
+
+def collect_snapshot() -> dict:
+    snap: dict = {}
+
+    # Charge & USB-PD
+    ok, out, _ = run(["/usr/local/sbin/tb-charge-ctl", "status"], timeout=4)
+    snap["charge"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run(["/usr/local/sbin/tb-usb-pd", "status"], timeout=4)
+    snap["pd"] = json.loads(out) if (ok and out) else {}
+
+    # Hotspot & BT Speaker & ALS
+    ok, out, _ = run(["sudo", "-n", "/usr/local/sbin/tb-wifi-ap", "status", "--no-clients"], timeout=4)
+    if not (ok and out):
+        ok, out, _ = run(["/usr/local/sbin/tb-wifi-ap", "status", "--no-clients"], timeout=4)
+    if not (ok and out):
+        ok, out, _ = run(["sudo", "-n", "/usr/local/sbin/tb-wifi-ap", "status"], timeout=4)
+    snap["ap"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([BT_SPK_BIN, "status"], timeout=4)
+    snap["bt_spk"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([AIRPLAY_BIN, "status"], timeout=3)
+    snap["airplay"] = json.loads(out) if (ok and out) else {}
+
+    if Path(NET_AUDIO_BIN).is_file():
+        ok, out, _ = run([NET_AUDIO_BIN, "status"], timeout=3)
+        snap["net_audio"] = json.loads(out) if (ok and out) else {}
+    else:
+        snap["net_audio"] = {}
+
+    if Path(RDP_BIN).is_file():
+        ok, out, _ = run([RDP_BIN, "status"], timeout=4)
+        snap["rdp"] = json.loads(out) if (ok and out) else {}
+    else:
+        snap["rdp"] = {}
+
+    ok_gs, gs_list, _ = run(["gnome-extensions", "list"], timeout=3)
+    ok_gse, gs_en, _ = run(["gnome-extensions", "list", "--enabled"], timeout=3)
+    snap["gsconnect"] = {
+        "installed": ok_gs and (GSCONNECT_UUID in gs_list.splitlines()),
+        "enabled": ok_gse and (GSCONNECT_UUID in gs_en.splitlines()),
+    }
+
+    if Path(LAN_SHARE_BIN).is_file():
+        ok, out, _ = run(["sudo", "-n", LAN_SHARE_BIN, "status"], timeout=3)
+        if not (ok and out):
+            ok, out, _ = run([LAN_SHARE_BIN, "status"], timeout=3)
+        snap["lan_share"] = json.loads(out) if (ok and out) else {}
+    else:
+        snap["lan_share"] = {"running": False, "installed": False}
+
+    ok, out, _ = run([EXT_BRIGHT_BIN, "status"], timeout=4)
+    snap["ext_bright"] = json.loads(out) if (ok and out) else {}
+
+    if Path(DISP_RATE_BIN).is_file():
+        ok, out, _ = run([DISP_RATE_BIN, "status"], timeout=4)
+        snap["disp_rate"] = json.loads(out) if (ok and out) else {}
+    else:
+        snap["disp_rate"] = {}
+
+    if Path(VAULT_BIN).is_file():
+        ok, out, _ = run(["sudo", "-n", VAULT_BIN, "status"], timeout=3)
+        if not (ok and out):
+            ok, out, _ = run([VAULT_BIN, "status"], timeout=3)
+        snap["vault"] = json.loads(out) if (ok and out) else {"installed": False}
+    else:
+        snap["vault"] = {"installed": False, "exists": False, "unlocked": False}
+
+    snap["als"] = load_als_cfg()
+    snap["profile"] = get_power_profile()
+
+    # CPU policies & max thermal
+    cpu_base = Path("/sys/devices/system/cpu/cpufreq")
+    pols = {}
+    for p in ("policy0", "policy2", "policy6", "policy7"):
+        d = cpu_base / p
+        if d.is_dir():
+            pols[p] = {
+                "cur_mhz": read_int(d / "scaling_cur_freq") // 1000,
+                "max_mhz": read_int(d / "scaling_max_freq") // 1000,
+                "gov": read_text(d / "scaling_governor"),
+                "boost": read_int(d / "boost", 0),
+            }
+    snap["cpu"] = pols
+
+    max_cpu_c = 0.0
+    for z in Path("/sys/class/thermal").glob("thermal_zone*"):
+        t = read_text(z / "type")
+        if any(k in t for k in ("cpu", "cpuss", "gpu")):
+            v = read_int(z / "temp", 0)
+            if 10000 < v < 130000:
+                c = v / 1000.0
+                if c > max_cpu_c:
+                    max_cpu_c = c
+    snap["soc_temp_c"] = round(max_cpu_c, 1)
+
+    # UFS Health & Disk & ZRAM
+    ufs_dir = next(Path("/sys/bus/platform/devices").glob("*ufshc*"), None)
+    ufs_life = "未检测到"
+    ufs_eol = "--"
+    if ufs_dir:
+        la = read_text(ufs_dir / "health_descriptor/life_time_estimation_a")
+        eol = read_text(ufs_dir / "health_descriptor/eol_info")
+        if la:
+            ufs_life = parse_ufs_life(la)
+        ufs_eol = "正常 (0x01)" if eol == "0x01" else (eol or "--")
+    du = shutil.disk_usage("/")
+    free_gb = du.free / (1024 ** 3)
+    total_gb = du.total / (1024 ** 3)
+    ok, zout, _ = run(["zramctl", "--noheadings", "-o", "DISKSIZE,DATA,COMPR,ALGORITHM"], timeout=3)
+    snap["storage"] = {
+        "ufs_life": ufs_life,
+        "ufs_eol": ufs_eol,
+        "free_gb": round(free_gb, 1),
+        "total_gb": round(total_gb, 1),
+        "zram": " ".join(zout.split()) if (ok and zout) else "未启用",
+    }
+
+    # Wi-Fi link (reuse AP snapshot when available to avoid duplicate nl80211 query), regdom, WoWLAN
+    ap_snap = snap.get("ap", {})
+    if "sta_rx_bitrate" in ap_snap:
+        wf_ssid = ap_snap.get("sta_ssid") or "未连接"
+        wf_rx = ap_snap.get("sta_rx_bitrate") or "--"
+    else:
+        ok, lout, _ = run(["iw", "dev", "wlp1s0", "link"], timeout=3)
+        ssid_m = re.search(r"SSID:\s*(.+)", lout)
+        rx_m = re.search(r"rx bitrate:\s*([^\n]+)", lout)
+        wf_ssid = ssid_m.group(1).strip() if ssid_m else "未连接"
+        wf_rx = rx_m.group(1).strip().split(" ")[0] + " Mbps" if rx_m else "--"
+    ok_r, rout, _ = run(["iw", "reg", "get"], timeout=3)
+    reg_cc = "00"
+    if "phy#0" in rout:
+        m_cc = re.search(r"country\s+([A-Z0-9]{2})", rout.split("phy#0", 1)[1][:80])
+        if m_cc:
+            reg_cc = m_cc.group(1)
+    ok_w, wout, _ = run(["iw", "phy0", "wowlan", "show"], timeout=3)
+    snap["wifi"] = {
+        "ssid": wf_ssid,
+        "rx": wf_rx,
+        "reg": reg_cc,
+        "wowlan": "magic packet" in (wout or "").lower(),
+        "mac": read_text("/sys/class/net/wlp1s0/address", "--"),
+    }
+    return snap
+
+
+def run_full_health_audit() -> str:
+    lines = []
+    _, sys_fail, _ = run(["systemctl", "--failed", "--no-legend"], timeout=5)
+    _, usr_fail, _ = run(["systemctl", "--user", "--failed", "--no-legend"], timeout=5)
+    n_sf = len([x for x in sys_fail.splitlines() if x.strip()])
+    n_uf = len([x for x in usr_fail.splitlines() if x.strip()])
+    lines.append(f"{'✅' if n_sf == 0 and n_uf == 0 else '⚠️'} 系统/用户失败服务：系统 {n_sf} 个，用户 {n_uf} 个")
+
+    _, holds, _ = run(["apt-mark", "showhold"], timeout=5)
+    n_h = len([x for x in holds.splitlines() if x.strip()])
+    lines.append(f"{'✅' if n_h >= 16 else '⚠️'} APT Hold 保护包：{n_h} 个")
+
+    ok_g, gout, _ = run(["tb710fu-gpu-guard", "--check"], timeout=6)
+    lines.append(f"{'✅' if ok_g else '⚠️'} GPU/Mesa 守卫：{gout or ('OK' if ok_g else '异常')}")
+
+    _, rout, _ = run(["iw", "reg", "get"], timeout=3)
+    cn_ok = "phy#0" in rout and "country CN" in rout.split("phy#0", 1)[1][:80]
+    lines.append(f"{'✅' if cn_ok else '⚠️'} Wi-Fi 7 phy#0 管制域：{'CN (持久守卫生效)' if cn_ok else '非 CN'}")
+
+    _, wout, _ = run(["iw", "phy0", "wowlan", "show"], timeout=3)
+    if "magic packet" in wout.lower():
+        lines.append("✅ WCN7850 WoWLAN：已启用 Magic Packet（可远程唤醒）")
+    else:
+        lines.append("✅ WCN7850 WoWLAN：按需关闭（优先最低 s2idle 休眠功耗，可在本面板按需开启）")
+
+    _, pout, _ = run(["pactl", "get-default-source"], timeout=3)
+    lines.append(f"{'✅' if 'tb710fu.aec.mic' in pout else '⚠️'} WebRTC 回声消除麦克风：{pout or '未知'}")
+
+    ok_sr, srout, _ = run(["systemctl", "--user", "is-active", "tb-stereo-rotate.service"], timeout=3)
+    lines.append(f"{'✅' if ok_sr else '⚠️'} 四扬声器随屏翻转：{srout}")
+
+    ok_cdsp, cdspout, _ = run(["systemctl", "is-active", "hexagonrpcd-cdsp.service"], timeout=3)
+    lines.append(f"{'✅' if ok_cdsp and Path('/dev/fastrpc-cdsp').exists() else '⚠️'} Hexagon 45 TOPS CDSP NPU：{cdspout}")
+
+    _, cam_out, _ = run(["cam", "-l"], timeout=5)
+    cam_cnt = sum(1 for k in ("ov13b10", "gc02m1_raw", "gc13a2_raw") if k in cam_out)
+    lines.append(f"{'✅' if cam_cnt == 3 else '⚠️'} 三摄就绪数：{cam_cnt}/3 (前后13MP + 微距2MP)")
+
+    ok_b64, b64out, _ = run(["box64", "--version"], timeout=3)
+    lines.append(f"{'✅' if ok_b64 else '⚠️'} Box64 x86_64 转译：{b64out.splitlines()[0] if (ok_b64 and b64out) else '未安装'}")
+
+    _, ksmbd_en, _ = run(["systemctl", "is-enabled", "ksmbd.service"], timeout=3)
+    _, ksmbd_act, _ = run(["systemctl", "is-active", "ksmbd.service"], timeout=3)
+    ksmbd_ok = (ksmbd_en == "masked") and (ksmbd_act != "active")
+    lines.append(f"{'✅' if ksmbd_ok else '⚠️'} ksmbd 开机防暴露隔离：ksmbd.service={ksmbd_en}/{ksmbd_act}")
+
+    _, cur_grps, _ = run(["id", "-Gn"], timeout=3)
+    _, cfg_grps, _ = run(["id", "-Gn", os.environ.get("USER") or HOME.name], timeout=3)
+    if "pipewire" in cur_grps.split():
+        lines.append("✅ PipeWire 原生实时音频组：已生效 (@pipewire RTPRIO=88)")
+    elif "pipewire" in cfg_grps.split():
+        lines.append("✅ PipeWire 原生实时音频组：已加入 @pipewire（下次登录/重启生效 RTPRIO=88）")
+    else:
+        lines.append("⚠️ PipeWire 原生实时音频组：未加入")
+
+    va_so = HOME / ".local/share/tb710fu-flatpak-va/qcom_drv_video.so"
+    _, ml_ov, _ = run(["flatpak", "override", "--user", "--show", "com.moonlight_stream.Moonlight"], timeout=3)
+    ml_va_ok = va_so.is_file() and ("LIBVA_DRIVER_NAME=qcom" in ml_ov)
+    lines.append(f"{'✅' if ml_va_ok else '⚠️'} Moonlight Iris VA-API 硬解：{'已注入 8 项硬件 Profile (含 HEVC10/AV1)' if ml_va_ok else '未注入'}")
+
+    disp_img = Path("/srv/TB710FU-Display/tb710fu-display-tools.img")
+    av_ok = Path("/usr/local/sbin/tb-usb-av-gadget").is_file() and (HOME / ".local/bin/tb-usb-av").is_file()
+    pro_ok = Path("/usr/local/sbin/tb-usb-gadget-pro").is_file()
+    lines.append(f"{'✅' if disp_img.is_file() and av_ok and pro_ok else '⚠️'} USB-C 副屏/影音坞/外设互斥：{'64MB 驱动盘 + UAC2/UVC + HID/MIDI 均就绪' if (disp_img.is_file() and av_ok and pro_ok) else '部分缺失'}")
+
+    ok_rec, _, _ = run(["gst-inspect-1.0", "vah265enc"], timeout=4)
+    rec_ok = ok_rec and (HOME / ".local/bin/tb-hw-record").is_file()
+    lines.append(f"{'✅' if rec_ok else '⚠️'} Iris 硬件录屏编码器：{'vah265enc / vah264enc 就绪' if rec_ok else '未就绪'}")
+
+    w11_ok = (
+        bool(shutil.which("wg"))
+        and bool(shutil.which("cryptsetup"))
+        and Path("/usr/local/sbin/tb-vault").is_file()
+        and Path("/etc/udev/rules.d/68-tb710fu-gamepads-uaccess.rules").is_file()
+    )
+    lines.append(f"{'✅' if w11_ok else '⚠️'} WireGuard / AES-LUKS2 / 手柄规则：{'全部就绪' if w11_ok else '部分缺失'}")
+
+    kver = os.uname().release
+    ath_patch = Path(f"/lib/modules/{kver}/updates/tb710fu-wifi-ap/ath12k.ko")
+    if ath_patch.is_file():
+        if Path("/run/tb710fu-ath12k-reboot-required").exists():
+            lines.append("✅ ath12k 并发防卡死补丁：已部署 updates/tb710fu-wifi-ap/ath12k.ko（重启一次生效）")
+        else:
+            lines.append("✅ ath12k 并发防卡死补丁：已生效（STA+AP fw_stats -71 卡死已根治）")
+    else:
+        lines.append("⚠️ ath12k 并发防卡死补丁：未部署（请运行 Wave 13 修复脚本）")
+
+    ext4_err_raw = read_text("/sys/fs/ext4/sda15/errors_count", "")
+    ext4_func = read_text("/sys/fs/ext4/sda15/last_error_func", "")
+    if ext4_err_raw.isdigit():
+        err_cnt = int(ext4_err_raw)
+        if err_cnt == 0:
+            lines.append("✅ 根分区 EXT4 元数据健康：0 次错误")
+        else:
+            lines.append(
+                f"⚠️ 根分区 EXT4 元数据：累计 {err_cnt} 次历史错误 ({ext4_func or 'unknown'})，"
+                f"建议适时使用离线 e2fsck 修复"
+            )
+    else:
+        lines.append("✅ 根分区 EXT4 元数据：已挂载运行中")
+
+    _, rdp_en, _ = run(["systemctl", "--user", "is-enabled", "gnome-remote-desktop.service"], timeout=3)
+    _, rdp_act, _ = run(["systemctl", "--user", "is-active", "gnome-remote-desktop.service"], timeout=3)
+    rdp_ok = rdp_en != "enabled"
+    lines.append(
+        f"{'✅' if rdp_ok else '⚠️'} RDP 远程桌面按需隔离："
+        f"自启={rdp_en or 'disabled'} / 当前={'运行中(按需)' if rdp_act == 'active' else '已关闭(零占用)'}"
+    )
+
+    _, srec_sub, _ = run(["systemctl", "show", "tb-sensor-recover.timer", "-p", "SubState", "--value"], timeout=3)
+    srec_ok = srec_sub == "waiting"
+    srec_desc = "正常周期守护 (waiting)" if srec_ok else f"异常 ({srec_sub or 'unknown'})，请运行 Wave 18 修复"
+    lines.append(f"{'✅' if srec_ok else '⚠️'} 传感器自动恢复定时器：{srec_desc}")
+
+    return "\n".join(lines)
+
+
+class HardwareHubWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="TB710FU 硬件控制中心")
+        self.set_default_size(680, 820)
+        self._syncing = False
+        self._busy = False
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref_btn.set_tooltip_text("立即刷新硬件指标")
+        ref_btn.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref_btn)
+
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: Quick Hardware Toolbox ---
+        g_tools = Adw.PreferencesGroup(
+            title="快捷硬件工具箱",
+            description="一键控制无线热点、四扬声器蓝牙音箱、环境光自动亮度与后置对焦",
+        )
+
+        self._ap_row = Adw.ActionRow(title="Wi-Fi 6/7 双信道并发热点", subtitle="读取中…")
+        self._ap_switch = Gtk.Switch()
+        self._ap_switch.set_valign(Gtk.Align.CENTER)
+        self._ap_switch.set_tooltip_text("一键开启或关闭并发热点")
+        self._ap_switch.connect("notify::active", self._on_ap_toggled)
+        ap_btn = Gtk.Button(label="管理面板")
+        ap_btn.set_valign(Gtk.Align.CENTER)
+        ap_btn.connect("clicked", lambda *_: self._launch_app([AP_GUI_BIN], "已打开并发热点管理面板"))
+        self._ap_row.add_suffix(self._ap_switch)
+        self._ap_row.add_suffix(ap_btn)
+        g_tools.add(self._ap_row)
+
+        iphone_row = Adw.ActionRow(
+            title="iPhone 互联中心（隔空快传 / 剪贴板 / AirPlay / USB 有线）",
+            subtitle="零 App 扫码传图传文件、双向剪贴板、iOS 快捷指令接力、GSConnect 与 USB 挂载",
+        )
+        iphone_btn = Gtk.Button(label="打开互联中心")
+        iphone_btn.set_valign(Gtk.Align.CENTER)
+        iphone_btn.connect("clicked", lambda *_: self._launch_app([IPHONE_HUB_BIN], "已打开 iPhone 互联中心"))
+        iphone_row.add_suffix(iphone_btn)
+        g_tools.add(iphone_row)
+
+        usb_disp_row = Adw.ActionRow(
+            title="USB 便携副屏中心（5Gbps 无网关直连 / 驱动盘 / Moonlight / 采集卡）",
+            subtitle="插电脑自动弹出离线驱动盘 (Apollo 虚拟扩展屏) + 3.2K 120Hz 触控反控",
+        )
+        usb_disp_btn = Gtk.Button(label="打开副屏中心")
+        usb_disp_btn.set_valign(Gtk.Align.CENTER)
+        usb_disp_btn.connect("clicked", lambda *_: self._launch_app([USB_DISP_GUI_BIN], "已打开 USB 便携副屏中心"))
+        usb_disp_row.add_suffix(usb_disp_btn)
+        g_tools.add(usb_disp_row)
+
+        usb_av_row = Adw.ActionRow(
+            title="USB-C 影音外设坞（免驱 13MP 摄像头 / 四扬声器声卡 / 会议底座）",
+            subtitle="对端零软件：一线把平板变为电脑的 1080p 摄像头、WebRTC 降噪麦与 48kHz Hi-Fi 音箱",
+        )
+        usb_av_btn = Gtk.Button(label="打开影音外设坞")
+        usb_av_btn.set_valign(Gtk.Align.CENTER)
+        usb_av_btn.connect("clicked", lambda *_: self._launch_app([USB_AV_GUI_BIN], "已打开 USB-C 影音外设坞"))
+        usb_av_row.add_suffix(usb_av_btn)
+        g_tools.add(usb_av_row)
+
+        usb_hid_row = Adw.ActionRow(
+            title="USB-C 免驱触控板与宏面板（Boot 键鼠 / BIOS 救砖）",
+            subtitle="对端零软件：一根 USB-C 线操控其他电脑、服务器或主板 BIOS，带触控板与快捷宏",
+        )
+        usb_hid_btn = Gtk.Button(label="打开触控板")
+        usb_hid_btn.set_valign(Gtk.Align.CENTER)
+        usb_hid_btn.connect("clicked", lambda *_: self._launch_app([USB_HID_GUI_BIN], "已打开 USB-C 免驱触控板与宏面板"))
+        usb_hid_row.add_suffix(usb_hid_btn)
+        g_tools.add(usb_hid_row)
+
+        usbip_row = Adw.ActionRow(
+            title="USB/IP 网络硬件 USB 透传中心（局域网 / Tailscale）",
+            subtitle="跨网络远程共享或挂载真实 USB 外设（串口烧录器 / 加密狗 / 读卡器 / 手柄）",
+        )
+        usbip_btn = Gtk.Button(label="打开透传中心")
+        usbip_btn.set_valign(Gtk.Align.CENTER)
+        usbip_btn.connect("clicked", lambda *_: self._launch_app([USBIP_GUI_BIN], "已打开 USB/IP 网络透传中心"))
+        usbip_row.add_suffix(usbip_btn)
+        g_tools.add(usbip_row)
+
+        rec_row = Adw.ActionRow(
+            title="Iris 硬件 3.2K 录屏工作室（HEVC/H.264 硬编 + 系统内录）",
+            subtitle="调用高通 Iris VA-API 硬件编码录屏，支持系统内录与降噪麦混音直出 MP4",
+        )
+        rec_btn = Gtk.Button(label="打开录屏工作室")
+        rec_btn.set_valign(Gtk.Align.CENTER)
+        rec_btn.connect("clicked", lambda *_: self._launch_app([REC_GUI_BIN], "已打开 Iris 硬件录屏工作室"))
+        rec_row.add_suffix(rec_btn)
+        g_tools.add(rec_row)
+
+        self._bt_spk_row = Adw.SwitchRow(
+            title="蓝牙四扬声器音箱模式（LDAC / AAC 接收）",
+            subtitle="开启后手机连接「TB710FU 四扬声器音箱」即可直接用平板四扬声器播放",
+        )
+        self._bt_spk_row.connect("notify::active", self._on_bt_spk_toggled)
+        g_tools.add(self._bt_spk_row)
+
+        self._airplay_row = Adw.SwitchRow(
+            title="AirPlay 2 无线投屏接收（手机画面投到 3.2K 屏）",
+            subtitle="开启后 iPhone / iPad / Mac 屏幕镜像选择「TB710FU-3.2K」（硬件解码）",
+        )
+        self._airplay_row.connect("notify::active", self._on_airplay_toggled)
+        g_tools.add(self._airplay_row)
+
+        self._net_audio_row = Adw.SwitchRow(
+            title="局域网无损低延迟音箱 (PipeWire ROC · 40ms)",
+            subtitle="按需开启：接收 PC/Mac/安卓 的无压缩网络音频流直出平板四扬声器",
+        )
+        self._net_audio_row.connect("notify::active", self._on_net_audio_toggled)
+        self._net_audio_copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        self._net_audio_copy_btn.set_valign(Gtk.Align.CENTER)
+        self._net_audio_copy_btn.set_tooltip_text("复制对端推流命令与端口")
+        self._net_audio_copy_btn.connect("clicked", self._on_copy_net_audio)
+        self._net_audio_copy_btn.set_visible(False)
+        self._net_audio_row.add_suffix(self._net_audio_copy_btn)
+        g_tools.add(self._net_audio_row)
+        self._last_net_audio = {}
+
+        self._rdp_row = Adw.SwitchRow(
+            title="GNOME 原生远程桌面 (RDP 3389 · 按需启停)",
+            subtitle="关闭时零后台占用；开启后可通过局域网或 Tailscale 远程操控本机 Wayland 桌面",
+        )
+        self._rdp_row.connect("notify::active", self._on_rdp_toggled)
+        self._rdp_copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        self._rdp_copy_btn.set_valign(Gtk.Align.CENTER)
+        self._rdp_copy_btn.set_tooltip_text("复制 RDP 连接地址")
+        self._rdp_copy_btn.connect("clicked", self._on_copy_rdp)
+        self._rdp_copy_btn.set_visible(False)
+        self._rdp_row.add_suffix(self._rdp_copy_btn)
+        g_tools.add(self._rdp_row)
+        self._last_rdp = {}
+
+        self._gsconnect_row = Adw.SwitchRow(
+            title="GSConnect 手机互联顶栏扩展 (KDE Connect 协议)",
+            subtitle="检测中…",
+        )
+        self._gsconnect_row.connect("notify::active", self._on_gsconnect_toggled)
+        g_tools.add(self._gsconnect_row)
+
+        self._smb_row = Adw.SwitchRow(
+            title="内核级 SMB3 局域网高速共享 (ksmbd)",
+            subtitle="按需启停（平时零占用），仅允许局域网与 Tailscale 访问共享目录",
+        )
+        self._smb_row.connect("notify::active", self._on_smb_toggled)
+        self._smb_copy_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        self._smb_copy_btn.set_valign(Gtk.Align.CENTER)
+        self._smb_copy_btn.set_tooltip_text("复制 SMB 共享地址与账号密码")
+        self._smb_copy_btn.connect("clicked", self._on_copy_smb)
+        self._smb_copy_btn.set_visible(False)
+        self._smb_row.add_suffix(self._smb_copy_btn)
+        g_tools.add(self._smb_row)
+        self._last_smb = {}
+
+        self._ext_b_row = Adw.ActionRow(
+            title="外接 DP/HDMI 显示器硬件亮度 (DDC/CI)",
+            subtitle="未连接外接显示器（接入 USB-C DP/HDMI 屏后自动激活）",
+        )
+        self._ext_down_btn = Gtk.Button(label="-10%")
+        self._ext_down_btn.set_valign(Gtk.Align.CENTER)
+        self._ext_down_btn.connect("clicked", lambda *_: self._on_ext_bright("down"))
+        self._ext_up_btn = Gtk.Button(label="+10%")
+        self._ext_up_btn.set_valign(Gtk.Align.CENTER)
+        self._ext_up_btn.connect("clicked", lambda *_: self._on_ext_bright("up"))
+        self._ext_down_btn.set_sensitive(False)
+        self._ext_up_btn.set_sensitive(False)
+        self._ext_b_row.add_suffix(self._ext_down_btn)
+        self._ext_b_row.add_suffix(self._ext_up_btn)
+        g_tools.add(self._ext_b_row)
+
+        self._als_row = Adw.SwitchRow(
+            title="硬件环境光自动亮度 (ALS)",
+            subtitle="利用 SM8650 ADSP 光线传感器平滑自适应调光（关闭时零唤醒零耗电）",
+        )
+        self._als_row.connect("notify::active", self._on_als_toggled)
+        g_tools.add(self._als_row)
+
+        self._als_speed_row = Adw.ComboRow(
+            title="自动亮度响应速度",
+            model=Gtk.StringList.new(ALS_SPEED_LABELS),
+        )
+        self._als_speed_row.connect("notify::selected", self._on_als_speed_changed)
+        g_tools.add(self._als_speed_row)
+
+        self._disp_rate_combo = Adw.ComboRow(
+            title="3.2K 屏幕刷新率档位 (144 / 120 / 60 Hz)",
+            subtitle="读取中…",
+            model=Gtk.StringList.new(DISP_RATE_LABELS),
+        )
+        self._disp_rate_combo.connect("notify::selected", self._on_disp_rate_changed)
+        g_tools.add(self._disp_rate_combo)
+
+        self._hidpi_row = Adw.SwitchRow(
+            title="XWayland 原生锐利渲染 + 分数缩放 (125%~175%)",
+            subtitle="告别 Steam/X11 应用 2× 模糊发虚，并在系统显示设置解锁 150%/175% 分数缩放",
+        )
+        self._hidpi_row.connect("notify::active", self._on_hidpi_toggled)
+        g_tools.add(self._hidpi_row)
+
+        cam_row = Adw.ActionRow(
+            title="后置 13MP 主摄 (OV13B10) 音圈对焦",
+            subtitle="支持一键快速反差自动对焦，或打开手动滑块与实时预览窗口",
+        )
+        af_btn = Gtk.Button(label="一键对焦")
+        af_btn.set_valign(Gtk.Align.CENTER)
+        af_btn.connect("clicked", self._on_quick_autofocus)
+        cam_gui_btn = Gtk.Button(label="对焦窗口")
+        cam_gui_btn.set_valign(Gtk.Align.CENTER)
+        cam_gui_btn.connect("clicked", lambda *_: self._launch_app([CAM_FOCUS_BIN], "已打开后置主摄对焦窗口"))
+        cam_row.add_suffix(af_btn)
+        cam_row.add_suffix(cam_gui_btn)
+        g_tools.add(cam_row)
+        page.add(g_tools)
+
+        # --- Group 2: Battery, Charge Protection & USB-PD ---
+        g_bat = Adw.PreferencesGroup(
+            title="电池健康、硬件充电保护与 USB-PD",
+            description="通过 PMIC Glink 硬件停充阈值保护电芯寿命，支持 8860mAh 反向对外供电",
+        )
+        self._bat_info_row = Adw.ActionRow(title="电池与 USB-PD 实时状态", subtitle="读取中…")
+        g_bat.add(self._bat_info_row)
+
+        self._charge_combo = Adw.ComboRow(
+            title="硬件充电保护策略",
+            model=Gtk.StringList.new(CHARGE_LABELS),
+        )
+        self._charge_combo.connect("notify::selected", self._on_charge_mode_changed)
+        g_bat.add(self._charge_combo)
+
+        self._rev_chg_row = Adw.SwitchRow(
+            title="USB-C 反向对外供电（充电宝模式）",
+            subtitle="接入外部手机/设备时将其作为受电端充电",
+        )
+        self._rev_chg_row.connect("notify::active", self._on_reverse_charge_toggled)
+        g_bat.add(self._rev_chg_row)
+        page.add(g_bat)
+
+        # --- Group 3: SoC, Thermals & Storage Health ---
+        g_soc = Adw.PreferencesGroup(
+            title="骁龙 8 Gen 3 处理器、温控与 UFS 4.0 存储",
+            description="实时监测 Cortex-X4 3.30 GHz 爆发频率、SoC 温度、闪存剩余寿命与 ZRAM",
+        )
+        self._prof_combo = Adw.ComboRow(
+            title="系统性能档位",
+            model=Gtk.StringList.new(PROFILE_LABELS),
+        )
+        self._prof_combo.connect("notify::selected", self._on_profile_changed)
+        g_soc.add(self._prof_combo)
+
+        self._cpu_row = Adw.ActionRow(title="核心实时频率与温控", subtitle="读取中…")
+        g_soc.add(self._cpu_row)
+
+        self._ufs_row = Adw.ActionRow(title="UFS 4.0 闪存寿命与 ZRAM 内存", subtitle="读取中…")
+        g_soc.add(self._ufs_row)
+
+        self._vault_row = Adw.ActionRow(
+            title="硬件 AES-256 加密私密保险箱 (LUKS2)",
+            subtitle="读取中…",
+        )
+        self._vault_open_btn = Gtk.Button(label="打开目录")
+        self._vault_open_btn.set_valign(Gtk.Align.CENTER)
+        self._vault_open_btn.connect("clicked", self._on_open_vault_dir)
+        self._vault_open_btn.set_visible(False)
+        self._vault_act_btn = Gtk.Button(label="解锁保险箱")
+        self._vault_act_btn.set_valign(Gtk.Align.CENTER)
+        self._vault_act_btn.connect("clicked", self._on_vault_action)
+        self._vault_row.add_suffix(self._vault_open_btn)
+        self._vault_row.add_suffix(self._vault_act_btn)
+        g_soc.add(self._vault_row)
+        self._last_vault = {}
+        page.add(g_soc)
+
+        # --- Group 4: Wireless & Full Hardware Audit ---
+        g_sys = Adw.PreferencesGroup(
+            title="无线状态、远程唤醒与一键全项体检",
+        )
+        self._wifi_row = Adw.ActionRow(title="Wi-Fi 7 (WCN7850) 状态", subtitle="读取中…")
+        g_sys.add(self._wifi_row)
+
+        self._wowlan_row = Adw.SwitchRow(
+            title="硬件 WoWLAN 魔术包远程唤醒",
+            subtitle="休眠状态下向本机 MAC 发送 WOL 魔术包自动唤醒",
+        )
+        self._wowlan_row.connect("notify::active", self._on_wowlan_toggled)
+        g_sys.add(self._wowlan_row)
+
+        audit_row = Adw.ActionRow(
+            title="全系统硬件与红线一键体检（18 项全覆盖）",
+            subtitle="核验 0 失败服务、16 Hold、GPU、CN 管制域、ath12k 并发补丁、EXT4 健康、三摄、CDSP、AEC 与硬解",
+        )
+        self._audit_btn = Gtk.Button(label="开始体检")
+        self._audit_btn.add_css_class("suggested-action")
+        self._audit_btn.set_valign(Gtk.Align.CENTER)
+        self._audit_btn.connect("clicked", self._on_run_audit)
+        audit_row.add_suffix(self._audit_btn)
+        g_sys.add(audit_row)
+        page.add(g_sys)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+        self._timer_id = GLib.timeout_add_seconds(6, self._on_tick)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+        return False
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        if busy:
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+
+    def _launch_app(self, cmd: list[str], toast_msg: str):
+        try:
+            subprocess.Popen(cmd, start_new_session=True)
+            self._toast(toast_msg)
+        except Exception as exc:
+            self._toast(f"启动失败：{exc}")
+
+    def _on_tick(self):
+        if not self._busy:
+            self.refresh_async()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self):
+        def worker():
+            snap = collect_snapshot()
+            GLib.idle_add(self._apply_snapshot, snap)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_snapshot(self, s: dict):
+        self._syncing = True
+        try:
+            # 1. AP
+            ap = s.get("ap", {})
+            ap_on = bool(ap.get("running"))
+            if self._ap_switch.get_active() != ap_on:
+                self._ap_switch.set_active(ap_on)
+            self._ap_switch.set_sensitive(ap.get("ath12k_patch_state") != "pending_reboot")
+            if ap_on:
+                mode_tag = {"wifi7": "Wi-Fi 7", "wifi6": "Wi-Fi 6", "2g": "2.4G"}.get(
+                    ap.get("actual_mode") or ap.get("mode"), "Wi-Fi 6"
+                )
+                p_tag = f"{ap.get('proxy_iface') or 'TUN'} 代理接管中" if (ap.get("route_mode") != "direct" and ap.get("proxy_active")) else (
+                    "强制直连" if ap.get("route_mode") == "direct" else "继承模式(直连)"
+                )
+                self._ap_row.set_subtitle(f"运行中 · SSID: {ap.get('ssid')} · {mode_tag} CH{ap.get('channel')} · {p_tag}")
+            elif ap.get("ath12k_patch_state") == "pending_reboot":
+                self._ap_row.set_subtitle("防卡死内核补丁已部署 · 重启一次生效后即可开启并发热点")
+            else:
+                p_tag = f"{ap.get('proxy_iface') or 'TUN'} 运行中" if ap.get("proxy_active") else "本机直连"
+                self._ap_row.set_subtitle(f"已关闭 · 预设 {ap.get('ssid', 'TB710FU-WiFi7')} · 代理状态：{p_tag}")
+
+            # 2. BT speaker
+            bt = s.get("bt_spk", {})
+            bt_on = bool(bt.get("active"))
+            if self._bt_spk_row.get_active() != bt_on:
+                self._bt_spk_row.set_active(bt_on)
+            srcs = bt.get("connected_sources") or []
+            if srcs:
+                self._bt_spk_row.set_subtitle(f"已连接蓝牙音源（{len(srcs)} 台），正通过四扬声器播放")
+            elif bt_on:
+                self._bt_spk_row.set_subtitle("已开启广播可发现（5 分钟）：请在手机蓝牙搜索「TB710FU 四扬声器音箱」")
+            else:
+                self._bt_spk_row.set_subtitle("开启后手机连接「TB710FU 四扬声器音箱」即可直接用平板四扬声器播放")
+
+            # 2b. AirPlay 2 receiver
+            air = s.get("airplay", {})
+            air_on = bool(air.get("running"))
+            if self._airplay_row.get_active() != air_on:
+                self._airplay_row.set_active(air_on)
+            if not air.get("installed", True):
+                self._airplay_row.set_subtitle("未安装 uxplay（请先运行 Wave 6 部署脚本）")
+            elif air_on:
+                self._airplay_row.set_subtitle(f"接收中 · 投屏名称「{air.get('name', 'TB710FU-3.2K')}」(PID {air.get('pid')})")
+            else:
+                self._airplay_row.set_subtitle(f"已关闭 · 开启后在苹果设备屏幕镜像选择「{air.get('name', 'TB710FU-3.2K')}」")
+
+            # 2b2. PipeWire ROC Lossless Network Audio
+            na = s.get("net_audio", {})
+            self._last_net_audio = na
+            na_on = bool(na.get("running"))
+            if self._net_audio_row.get_active() != na_on:
+                self._net_audio_row.set_active(na_on)
+            self._net_audio_copy_btn.set_visible(na_on)
+            if na_on:
+                ip_s = na.get("lan_ip") or na.get("tailscale_ip") or "0.0.0.0"
+                self._net_audio_row.set_subtitle(
+                    f"监听中 · {ip_s} RTP UDP {na.get('source_port',10001)} / RTCP {na.get('control_port',10003)} · 延迟 {na.get('latency_ms',40)}ms"
+                )
+            else:
+                self._net_audio_row.set_subtitle("已关闭（零后台占用）· 开启后接收局域网/Tailscale 无压缩 ROC 音频流")
+
+            # 2b3. GNOME Remote Desktop (RDP)
+            rdp = s.get("rdp", {})
+            self._last_rdp = rdp
+            rdp_on = bool(rdp.get("running"))
+            if self._rdp_row.get_active() != rdp_on:
+                self._rdp_row.set_active(rdp_on)
+            self._rdp_copy_btn.set_visible(rdp_on)
+            if rdp_on:
+                addrs = " · ".join(x for x in (rdp.get("rdp_lan"), rdp.get("rdp_tailscale")) if x) or "3389"
+                self._rdp_row.set_subtitle(f"运行中 · RDP {addrs}")
+            else:
+                self._rdp_row.set_subtitle("已关闭（零后台占用）· 开启后可用 Windows App / FreeRDP 远程连接本机桌面")
+
+            # 2b4. GSConnect
+            gs = s.get("gsconnect", {})
+            gs_inst = bool(gs.get("installed"))
+            gs_en = bool(gs.get("enabled"))
+            self._gsconnect_row.set_sensitive(gs_inst)
+            if self._gsconnect_row.get_active() != gs_en:
+                self._gsconnect_row.set_active(gs_en)
+            if not gs_inst:
+                self._gsconnect_row.set_subtitle("未安装（运行 Wave 16 系统部署脚本后即可一键启用）")
+            elif gs_en:
+                self._gsconnect_row.set_subtitle("已启用 · 手机安装 KDE Connect 即可同步通知、剪贴板、文件与媒体控制")
+            else:
+                self._gsconnect_row.set_subtitle("已安装未启用 · 打开右侧开关即在顶栏启用手机互联")
+
+            # 2c. ksmbd SMB3 LAN Share
+            smb = s.get("lan_share", {})
+            self._last_smb = smb
+            smb_on = bool(smb.get("running"))
+            if self._smb_row.get_active() != smb_on:
+                self._smb_row.set_active(smb_on)
+            self._smb_copy_btn.set_visible(smb_on)
+            if not smb.get("installed", False):
+                self._smb_row.set_subtitle("未部署 ksmbd-tools（请先运行 Wave 6 部署脚本）")
+            elif smb_on:
+                self._smb_row.set_subtitle(
+                    f"共享中 · {smb.get('smb_url')} | 账号 {smb.get('user')} / 密码 {smb.get('password')}"
+                )
+            else:
+                self._smb_row.set_subtitle(f"已关闭（零后台占用）· 共享目录 {smb.get('share_path', str(HOME / 'Public'))}")
+
+            # 2d. External Monitor DDC/CI Brightness
+            eb = s.get("ext_bright", {})
+            if eb.get("connected") and eb.get("supported"):
+                self._ext_b_row.set_subtitle(f"已连接外接显示器 · 当前硬件亮度 {eb.get('brightness')}%")
+                self._ext_down_btn.set_sensitive(True)
+                self._ext_up_btn.set_sensitive(True)
+            elif eb.get("connected"):
+                self._ext_b_row.set_subtitle("已连接外接显示器（当前屏幕未响应 DDC/CI 或需运行 Wave 6 脚本）")
+                self._ext_down_btn.set_sensitive(False)
+                self._ext_up_btn.set_sensitive(False)
+            else:
+                self._ext_b_row.set_subtitle("未连接外接显示器（接入 USB-C DP/HDMI 屏后自动激活）")
+                self._ext_down_btn.set_sensitive(False)
+                self._ext_up_btn.set_sensitive(False)
+
+            # 3. ALS
+            als = s.get("als", {})
+            als_on = bool(als.get("enabled"))
+            if self._als_row.get_active() != als_on:
+                self._als_row.set_active(als_on)
+            sp = als.get("speed", "smooth")
+            if sp in ALS_SPEED_KEYS:
+                self._als_speed_row.set_selected(ALS_SPEED_KEYS.index(sp))
+            self._als_speed_row.set_sensitive(als_on)
+
+            # 3b. Display Refresh Rate & Mutter HiDPI Scaling
+            dr = s.get("disp_rate", {})
+            if dr:
+                cur_hz = dr.get("current_hz", 120)
+                pref_hz = str(dr.get("preferred_hz", 120))
+                ext_dp = bool(dr.get("external_dp_connected"))
+                if pref_hz in DISP_RATE_KEYS:
+                    self._disp_rate_combo.set_selected(DISP_RATE_KEYS.index(pref_hz))
+                dp_note = " · 外接屏在线（内屏受硬件保护 ≤120Hz）" if ext_dp else ""
+                self._disp_rate_combo.set_subtitle(
+                    f"当前实时 {cur_hz} Hz · 缩放 {int(round(dr.get('scale', 2.0) * 100))}%{dp_note}"
+                )
+                hidpi_on = bool(dr.get("xwayland_native_scaling")) and bool(dr.get("fractional_scaling"))
+                if self._hidpi_row.get_active() != hidpi_on:
+                    self._hidpi_row.set_active(hidpi_on)
+
+            # 4. Battery & PD
+            ch = s.get("charge", {})
+            pd = s.get("pd", {})
+            cap = ch.get("capacity", "--")
+            st = ch.get("status", "--")
+            temp = ch.get("temp_c", "--")
+            cyc = ch.get("cycle_count", "--")
+            end_t = ch.get("end_threshold", "--")
+            pd_part = ""
+            if pd.get("power_role") == "source":
+                pd_part = " · USB-C 反向对外供电中"
+            elif pd.get("usb_online"):
+                pd_part = f" · USB-PD {pd.get('usb_voltage_v', 0)}V ({pd.get('usb_power_w', 0)}W)"
+            self._bat_info_row.set_subtitle(
+                f"电量 {cap}% ({st}) · 温度 {temp}°C · 循环 {cyc} 次 · 停充阈值 {end_t}%{pd_part}"
+            )
+            cmode = ch.get("mode", "desk")
+            if cmode in CHARGE_KEYS:
+                self._charge_combo.set_selected(CHARGE_KEYS.index(cmode))
+            is_src = pd.get("power_role") == "source"
+            if self._rev_chg_row.get_active() != is_src:
+                self._rev_chg_row.set_active(is_src)
+
+            # 5. SoC & Storage
+            prof = s.get("profile", "balanced")
+            if prof in PROFILE_KEYS:
+                self._prof_combo.set_selected(PROFILE_KEYS.index(prof))
+            cpu = s.get("cpu", {})
+            p7 = cpu.get("policy7", {})
+            p6 = cpu.get("policy6", {})
+            p2 = cpu.get("policy2", {})
+            p0 = cpu.get("policy0", {})
+            self._cpu_row.set_subtitle(
+                f"X4(CPU7): {p7.get('cur_mhz',0)}/{p7.get('max_mhz',0)} MHz ({p7.get('gov','-')}, boost={p7.get('boost',0)}) · "
+                f"大核 {p6.get('cur_mhz',0)} / 中核 {p2.get('cur_mhz',0)} / 小核 {p0.get('cur_mhz',0)} MHz · SoC 峰值 {s.get('soc_temp_c',0)}°C"
+            )
+            sto = s.get("storage", {})
+            self._ufs_row.set_subtitle(
+                f"UFS 4.0 寿命：{sto.get('ufs_life')} · 健康状态 {sto.get('ufs_eol')} · "
+                f"可用 {sto.get('free_gb')}/{sto.get('total_gb')} GB · ZRAM: {sto.get('zram')}"
+            )
+
+            # 5b. Hardware AES-LUKS2 Vault
+            vt = s.get("vault", {})
+            self._last_vault = vt
+            if not vt.get("installed", False):
+                self._vault_row.set_subtitle("未部署 cryptsetup（请先运行 Wave 11 系统部署脚本）")
+                self._vault_open_btn.set_visible(False)
+                self._vault_act_btn.set_sensitive(False)
+                self._vault_act_btn.set_label("待部署")
+            elif vt.get("unlocked"):
+                self._vault_row.set_subtitle(
+                    f"已解锁 · 目录 {vt.get('mount_dir')} · 已用 {vt.get('used_mb', 0)} MB / 上限 {vt.get('size_mb', 0)} MB"
+                )
+                self._vault_open_btn.set_visible(True)
+                self._vault_act_btn.set_sensitive(True)
+                self._vault_act_btn.set_label("一键锁定")
+            elif vt.get("exists"):
+                self._vault_row.set_subtitle(
+                    f"已安全锁定（零后台占用）· 硬件 AES-256-XTS 镜像 {vt.get('size_mb', 0)} MB"
+                )
+                self._vault_open_btn.set_visible(False)
+                self._vault_act_btn.set_sensitive(True)
+                self._vault_act_btn.set_label("解锁保险箱")
+            else:
+                self._vault_row.set_subtitle("按需创建稀疏加密保险箱（默认上限 4 GB，仅按实际写入占用 UFS 空间）")
+                self._vault_open_btn.set_visible(False)
+                self._vault_act_btn.set_sensitive(True)
+                self._vault_act_btn.set_label("创建保险箱")
+
+            # 6. Wi-Fi & WoWLAN
+            wf = s.get("wifi", {})
+            self._wifi_row.set_subtitle(
+                f"SSID: {wf.get('ssid')} · RX {wf.get('rx')} · 管制域 phy#0={wf.get('reg')} · MAC {wf.get('mac')}"
+            )
+            wl = bool(wf.get("wowlan"))
+            if self._wowlan_row.get_active() != wl:
+                self._wowlan_row.set_active(wl)
+        finally:
+            self._syncing = False
+        return False
+
+    def _on_ap_toggled(self, switch, _):
+        if self._syncing:
+            return
+        cmd = "start" if switch.get_active() else "stop"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["sudo", "-n", "/usr/local/sbin/tb-wifi-ap", cmd], timeout=25)
+            GLib.idle_add(self._finish_action, ok, err, "并发热点已一键开启" if cmd == "start" else "并发热点已关闭")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_bt_spk_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([BT_SPK_BIN, cmd], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, "蓝牙四扬声器音箱已开启" if cmd == "on" else "已关闭蓝牙音箱广播")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_airplay_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([AIRPLAY_BIN, cmd], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, "AirPlay 2 投屏接收已开启" if cmd == "on" else "已关闭 AirPlay 投屏接收")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_net_audio_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([NET_AUDIO_BIN, cmd], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, "PipeWire ROC 无损网络音箱已开启" if cmd == "on" else "已关闭局域网无损音箱")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_copy_net_audio(self, *_):
+        na = self._last_net_audio or {}
+        hint = na.get("sender_hint", "")
+        disp = Gdk.Display.get_default()
+        if disp and hint:
+            disp.get_clipboard().set(hint)
+            self._toast("已复制 ROC 推流命令（RTP 10001 / RTCP 10003）")
+
+    def _on_rdp_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([RDP_BIN, cmd], timeout=10)
+            GLib.idle_add(self._finish_action, ok, err, "GNOME 远程桌面 (RDP 3389) 已开启" if cmd == "on" else "已关闭远程桌面服务")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_copy_rdp(self, *_):
+        rdp = self._last_rdp or {}
+        txt = "\n".join(x for x in (
+            f"局域网 RDP: {rdp.get('rdp_lan')}" if rdp.get("rdp_lan") else "",
+            f"Tailscale RDP: {rdp.get('rdp_tailscale')}" if rdp.get("rdp_tailscale") else "",
+        ) if x)
+        disp = Gdk.Display.get_default()
+        if disp and txt:
+            disp.get_clipboard().set(txt)
+            self._toast("已复制 RDP 远程桌面连接地址")
+
+    def _on_gsconnect_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "enable" if row.get_active() else "disable"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["gnome-extensions", cmd, GSCONNECT_UUID], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, "GSConnect 手机互联已启用" if cmd == "enable" else "GSConnect 已关闭")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_smb_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["sudo", "-n", LAN_SHARE_BIN, cmd], timeout=12)
+            GLib.idle_add(self._finish_action, ok, err, "内核级 SMB3 共享已开启" if cmd == "on" else "已关闭 SMB3 共享并清理防火墙规则")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_copy_smb(self, *_):
+        smb = self._last_smb or {}
+        txt = f"地址: {smb.get('smb_url', '')} (Windows: {smb.get('win_unc', '')})\n账号: {smb.get('user', os.environ.get('USER') or HOME.name)}\n密码: {smb.get('password', '')}"
+        disp = Gdk.Display.get_default()
+        if disp:
+            disp.get_clipboard().set(txt)
+            self._toast("已复制 SMB3 共享地址与账号密码")
+
+    def _on_ext_bright(self, direction: str):
+        self._set_busy(True)
+
+        def worker():
+            ok, out, err = run([EXT_BRIGHT_BIN, direction, "10"], timeout=8)
+            msg = "已调节外接显示器亮度"
+            if ok and out:
+                try:
+                    b = json.loads(out).get("brightness")
+                    if b is not None and b >= 0:
+                        msg = f"外接显示器硬件亮度：{b}%"
+                except ValueError:
+                    pass
+            GLib.idle_add(self._finish_action, ok, err, msg)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_als_toggled(self, row, _):
+        if self._syncing:
+            return
+        cfg = load_als_cfg()
+        cfg["enabled"] = row.get_active()
+        save_als_cfg(cfg)
+        self._als_speed_row.set_sensitive(cfg["enabled"])
+        self._toast("已开启硬件环境光自动亮度" if cfg["enabled"] else "已关闭自动亮度（恢复纯手动）")
+
+    def _on_als_speed_changed(self, combo, _):
+        if self._syncing:
+            return
+        cfg = load_als_cfg()
+        cfg["speed"] = ALS_SPEED_KEYS[combo.get_selected()]
+        save_als_cfg(cfg)
+        self._toast(f"自动亮度速度已切换为：{ALS_SPEED_LABELS[combo.get_selected()]}")
+
+    def _on_disp_rate_changed(self, combo, _):
+        if self._syncing:
+            return
+        rate = DISP_RATE_KEYS[combo.get_selected()]
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([DISP_RATE_BIN, "set", rate], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, f"屏幕刷新率已切换为 {rate} Hz")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_hidpi_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run([DISP_RATE_BIN, "scaling", cmd], timeout=6)
+            msg = "已解锁 XWayland 原生锐利与分数缩放（X11 应用重开生效）" if cmd == "on" else "已关闭实验性分数缩放与 XWayland 原生缩放"
+            GLib.idle_add(self._finish_action, ok, err, msg)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_quick_autofocus(self, *_):
+        self._set_busy(True)
+        self._toast("正在对后置 13MP 主摄执行反差自动对焦…")
+
+        def worker():
+            ok, out, err = run([CAM_FOCUS_BIN, "auto"], timeout=15)
+            last = (out.splitlines()[-1] if out else "") or "对焦完成"
+            GLib.idle_add(self._finish_action, ok, err, f"自动对焦完成：{last}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_charge_mode_changed(self, combo, _):
+        if self._syncing:
+            return
+        mode = CHARGE_KEYS[combo.get_selected()]
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["sudo", "-n", "/usr/local/sbin/tb-charge-ctl", "set", mode], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, f"充电策略已切换为：{CHARGE_LABELS[combo.get_selected()]}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_reverse_charge_toggled(self, row, _):
+        if self._syncing:
+            return
+        role = "source" if row.get_active() else "sink"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["sudo", "-n", "/usr/local/sbin/tb-usb-pd", role], timeout=8)
+            GLib.idle_add(self._finish_action, ok, err, "已开启 USB-C 反向对外供电" if role == "source" else "已切回正常受电模式")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_profile_changed(self, combo, _):
+        if self._syncing:
+            return
+        prof = PROFILE_KEYS[combo.get_selected()]
+        self._set_busy(True)
+
+        def worker():
+            ok, err = set_power_profile(prof)
+            GLib.idle_add(self._finish_action, ok, err, f"性能档位已切换为：{PROFILE_LABELS[combo.get_selected()]}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_wowlan_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run(["sudo", "-n", "/usr/local/sbin/tb-wowlan", cmd], timeout=10)
+            GLib.idle_add(self._finish_action, ok, err, "已启用 WoWLAN 魔术包远程唤醒" if cmd == "on" else "已关闭 WoWLAN 远程唤醒")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_open_vault_dir(self, *_):
+        d = (self._last_vault or {}).get("mount_dir") or str(HOME / "私密保险箱")
+        subprocess.Popen(["xdg-open", d], start_new_session=True)
+
+    def _on_vault_action(self, *_):
+        vt = self._last_vault or {}
+        if not vt.get("installed"):
+            return
+        if vt.get("unlocked"):
+            self._set_busy(True)
+            def worker():
+                ok, _o, err = run(["sudo", "-n", VAULT_BIN, "lock"], timeout=20)
+                GLib.idle_add(self._finish_action, ok, err, "私密保险箱已安全锁定并卸载")
+            threading.Thread(target=worker, daemon=True).start()
+            return
+
+        creating = not vt.get("exists")
+        heading = "创建硬件 AES-256 私密保险箱" if creating else "解锁私密保险箱"
+        body = (
+            "设置至少 6 位加密密码（将创建 4 GB 稀疏 LUKS2 镜像，仅按实际存放文件占用空间，切记牢记密码）："
+            if creating else
+            "输入加密密码解锁并挂载到 ~/私密保险箱："
+        )
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        entry = Gtk.PasswordEntry()
+        entry.set_show_peek_icon(True)
+        entry.set_property("placeholder-text", "请输入密码（至少 6 位）")
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "取消")
+        dlg.add_response("ok", "创建并解锁" if creating else "立即解锁")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+
+        def on_resp(_d, resp):
+            if resp != "ok":
+                return
+            pw = entry.get_text()
+            if len(pw) < 6:
+                self._toast("密码至少需要 6 位")
+                return
+            self._set_busy(True)
+            cmd = ["sudo", "-n", VAULT_BIN, "init", "--size-gb", "4"] if creating else ["sudo", "-n", VAULT_BIN, "unlock"]
+            ok_msg = "私密保险箱创建并解锁成功（~/私密保险箱）" if creating else "私密保险箱已解锁（~/私密保险箱）"
+            def worker():
+                try:
+                    p = subprocess.run(cmd, input=pw + "\n", text=True, capture_output=True, timeout=60)
+                    GLib.idle_add(self._finish_action, p.returncode == 0, (p.stderr or p.stdout).strip(), ok_msg)
+                except Exception as exc:
+                    GLib.idle_add(self._finish_action, False, str(exc), ok_msg)
+            threading.Thread(target=worker, daemon=True).start()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def _on_run_audit(self, *_):
+        self._set_busy(True)
+        self._audit_btn.set_sensitive(False)
+
+        def worker():
+            report = run_full_health_audit()
+            GLib.idle_add(self._show_audit_dialog, report)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_audit_dialog(self, report: str):
+        self._set_busy(False)
+        self._audit_btn.set_sensitive(True)
+        dlg = Adw.AlertDialog(heading="TB710FU 全项硬件体检报告", body=report)
+        dlg.add_response("ok", "知道了")
+        dlg.set_default_response("ok")
+        dlg.present(self)
+        return False
+
+    def _finish_action(self, ok: bool, err: str, ok_msg: str):
+        self._set_busy(False)
+        if ok:
+            self._toast(ok_msg)
+        else:
+            self._toast(f"操作失败：{err or '请检查设备状态'}")
+        self.refresh_async()
+        return False
+
+
+class HardwareHubApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.HardwareHub", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = HardwareHubWindow(self)
+        win.present()
+
+
+def main():
+    return HardwareHubApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

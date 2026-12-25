@@ -9,13 +9,16 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 const HELPER_PATH = '/usr/local/sbin/tb-usb-net.sh';
-const POLL_INTERVAL_SEC = 4;
+const POLL_INTERVAL_ACTIVE_SEC = 4;
+const POLL_INTERVAL_IDLE_SEC = 30;
+
+const ACTIVE_MODES = new Set(['share', 'client', 'mtp', 'iso', 'disk', 'serial']);
 
 const UsbNetToggle = GObject.registerClass(
 class UsbNetToggle extends QuickMenuToggle {
     _init(onSelectMode, onQuickToggle) {
         super._init({
-            title: 'USB 网络',
+            title: 'USB-C 模式',
             subtitle: '已关闭',
             iconName: 'network-wired-symbolic',
             toggleMode: false,
@@ -24,9 +27,8 @@ class UsbNetToggle extends QuickMenuToggle {
         this._onSelectMode = onSelectMode;
         this._onQuickToggle = onQuickToggle;
 
-        this.menu.setHeader('network-wired-symbolic', 'USB 网络模式', '分享本机网络或接入外部 USB 网络');
+        this.menu.setHeader('network-wired-symbolic', 'USB-C 多功能模式', '网络共享 · 外设联网 · MTP · 虚拟启动盘 · 串口');
 
-        // Live status detail row
         this._statusItem = new PopupMenu.PopupBaseMenuItem({
             reactive: false,
             can_focus: false,
@@ -40,7 +42,6 @@ class UsbNetToggle extends QuickMenuToggle {
         this._statusItem.add_child(this._statusLabel);
         this.menu.addMenuItem(this._statusItem);
 
-        // Optional warning row (e.g., detected phone needing missing rndis_host/ipheth driver)
         this._warnItem = new PopupMenu.PopupBaseMenuItem({
             reactive: false,
             can_focus: false,
@@ -57,14 +58,25 @@ class UsbNetToggle extends QuickMenuToggle {
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        // 3 mode items: Share, Client, Off
-        this._shareItem = new PopupMenu.PopupMenuItem('USB 分享网络（共享给其他设备）');
+        this._shareItem = new PopupMenu.PopupMenuItem('USB 分享网络（NCM + NAT）');
         this._shareItem.connect('activate', () => this._onSelectMode('share'));
         this.menu.addMenuItem(this._shareItem);
 
-        this._clientItem = new PopupMenu.PopupMenuItem('USB 访问网络（接入外部设备）');
+        this._clientItem = new PopupMenu.PopupMenuItem('USB 访问网络（接入手机 / 网卡）');
         this._clientItem.connect('activate', () => this._onSelectMode('client'));
         this.menu.addMenuItem(this._clientItem);
+
+        this._mtpItem = new PopupMenu.PopupMenuItem('USB 文件传输（MTP → /srv/TB710FU-USB）');
+        this._mtpItem.connect('activate', () => this._onSelectMode('mtp'));
+        this.menu.addMenuItem(this._mtpItem);
+
+        this._isoItem = new PopupMenu.PopupMenuItem('USB 虚拟启动盘（自动挂载 ~/ISO 最新镜像）');
+        this._isoItem.connect('activate', () => this._onSelectMode('iso-auto'));
+        this.menu.addMenuItem(this._isoItem);
+
+        this._serialItem = new PopupMenu.PopupMenuItem('USB 串口调试（CDC-ACM /dev/ttyGS0）');
+        this._serialItem.connect('activate', () => this._onSelectMode('serial'));
+        this.menu.addMenuItem(this._serialItem);
 
         this._offItem = new PopupMenu.PopupMenuItem('关闭');
         this._offItem.connect('activate', () => this._onSelectMode('off'));
@@ -91,12 +103,12 @@ class UsbNetToggle extends QuickMenuToggle {
         if (busy) {
             this.subtitle = '切换中…';
             this.iconName = 'network-wired-acquiring-symbolic';
-            this._statusLabel.text = '正在切换 USB 角色与网络配置…';
+            this._statusLabel.text = '正在切换 USB-C 角色与 Gadget 功能…';
             this._warnItem.visible = false;
             return;
         }
 
-        const isActive = mode === 'share' || mode === 'client';
+        const isActive = ACTIVE_MODES.has(mode);
         this.checked = isActive;
 
         if (mode === 'share') {
@@ -140,22 +152,34 @@ class UsbNetToggle extends QuickMenuToggle {
                     this._warnItem.visible = false;
                 }
             }
+        } else if (mode === 'mtp') {
+            this.iconName = 'drive-removable-media-symbolic';
+            this.subtitle = 'MTP 文件传输';
+            this._statusLabel.text = '已绑定 MTP 共享目录：/srv/TB710FU-USB（插入电脑即可传文件）';
+            this._warnItem.visible = false;
+        } else if (mode === 'iso' || mode === 'disk') {
+            this.iconName = 'media-optical-symbolic';
+            this.subtitle = mode === 'iso' ? '虚拟启动盘' : '虚拟 U 盘';
+            this._statusLabel.text = `已挂载镜像：${state.iface || state.mass_image || '未知'}（USB 3.0）`;
+            this._warnItem.visible = false;
+        } else if (mode === 'serial') {
+            this.iconName = 'utilities-terminal-symbolic';
+            this.subtitle = 'USB 串口';
+            this._statusLabel.text = `CDC-ACM 串口已就绪：${state.iface || '/dev/ttyGS0'}`;
+            this._warnItem.visible = false;
         } else {
             this.iconName = 'network-wired-symbolic';
             this.subtitle = '已关闭';
-            this._statusLabel.text = 'USB 网络共享与访问均已关闭';
+            this._statusLabel.text = '所有 USB-C Gadget 与网络共享模式均已关闭';
             this._warnItem.visible = false;
         }
 
-        this._shareItem.setOrnament(
-            mode === 'share' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE
-        );
-        this._clientItem.setOrnament(
-            mode === 'client' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE
-        );
-        this._offItem.setOrnament(
-            !isActive ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE
-        );
+        this._shareItem.setOrnament(mode === 'share' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        this._clientItem.setOrnament(mode === 'client' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        this._mtpItem.setOrnament(mode === 'mtp' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        this._isoItem.setOrnament((mode === 'iso' || mode === 'disk') ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        this._serialItem.setOrnament(mode === 'serial' ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+        this._offItem.setOrnament(!isActive ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
     }
 });
 
@@ -175,12 +199,18 @@ class UsbNetSystemIndicator extends SystemIndicator {
             clients: [],
             nm_state: '',
             usb_devices: [],
+            mass_image: '',
             hint: '',
         };
         this._lastActiveMode = 'share';
         this._busy = false;
         this._destroyed = false;
         this._pollId = 0;
+        this._pollIntervalSec = 0;
+        this._lastRawJson = null;
+        this._qsMenu = Main.panel.statusArea.quickSettings?.menu ?? null;
+        this._qsOpenId = 0;
+        this._toggleMenuOpenId = 0;
 
         this._indicator = this._addIndicator();
         this._indicator.icon_name = 'network-wired-symbolic';
@@ -192,20 +222,29 @@ class UsbNetSystemIndicator extends SystemIndicator {
         );
         this.quickSettingsItems.push(this._toggle);
 
-        this._toggle.menu.connect('open-state-changed', (_menu, isOpen) => {
-            if (isOpen)
+        this._toggleMenuOpenId = this._toggle.menu.connect('open-state-changed', (_menu, isOpen) => {
+            if (isOpen && !this._busy)
                 this._refreshStatus();
+            this._syncPolling();
         });
+        if (this._qsMenu) {
+            this._qsOpenId = this._qsMenu.connect('open-state-changed', (_menu, isOpen) => {
+                if (isOpen && !this._busy)
+                    this._refreshStatus();
+                this._syncPolling();
+            });
+        }
 
+        // Stage 14: zero background forks while mode === 'off' and menu is closed;
+        // _refreshStatus() calls _syncPolling() and arms 4s polling if an active mode is running.
         this._refreshStatus();
-        this._startPolling();
     }
 
     _handleQuickToggle() {
         if (this._busy)
             return;
         const mode = this._state.mode || 'off';
-        if (mode === 'share' || mode === 'client')
+        if (ACTIVE_MODES.has(mode))
             this._switchMode('off');
         else
             this._switchMode(this._lastActiveMode || 'share');
@@ -213,7 +252,7 @@ class UsbNetSystemIndicator extends SystemIndicator {
 
     _syncUI() {
         const mode = this._state.mode || 'off';
-        if (mode === 'share' || mode === 'client')
+        if (mode === 'share' || mode === 'client' || mode === 'mtp')
             this._lastActiveMode = mode;
 
         this._toggle.syncState(this._state, this._busy);
@@ -227,15 +266,50 @@ class UsbNetSystemIndicator extends SystemIndicator {
         } else if (mode === 'client') {
             this._indicator.icon_name = 'network-receive-symbolic';
             this._indicator.visible = true;
+        } else if (mode === 'mtp') {
+            this._indicator.icon_name = 'drive-removable-media-symbolic';
+            this._indicator.visible = true;
+        } else if (mode === 'iso' || mode === 'disk') {
+            this._indicator.icon_name = 'media-optical-symbolic';
+            this._indicator.visible = true;
+        } else if (mode === 'serial') {
+            this._indicator.icon_name = 'utilities-terminal-symbolic';
+            this._indicator.visible = true;
         } else {
             this._indicator.visible = false;
         }
     }
 
-    _startPolling() {
-        if (this._pollId)
+    _stopPolling() {
+        if (this._pollId) {
+            GLib.Source.remove(this._pollId);
+            this._pollId = 0;
+        }
+        this._pollIntervalSec = 0;
+    }
+
+    _syncPolling() {
+        if (this._destroyed) {
+            this._stopPolling();
             return;
-        this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, POLL_INTERVAL_SEC, () => {
+        }
+        if (ACTIVE_MODES.has(this._state.mode || 'off'))
+            this._startPolling(POLL_INTERVAL_ACTIVE_SEC);
+        else if (this._qsMenu?.isOpen || this._toggle?.menu?.isOpen)
+            this._startPolling(POLL_INTERVAL_IDLE_SEC);
+        else
+            this._stopPolling();
+    }
+
+    _startPolling(intervalSec = POLL_INTERVAL_IDLE_SEC) {
+        if (this._pollId && this._pollIntervalSec === intervalSec)
+            return;
+        if (this._pollId) {
+            GLib.Source.remove(this._pollId);
+            this._pollId = 0;
+        }
+        this._pollIntervalSec = intervalSec;
+        this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, intervalSec, () => {
             if (this._destroyed)
                 return GLib.SOURCE_REMOVE;
             if (!this._busy)
@@ -259,10 +333,15 @@ class UsbNetSystemIndicator extends SystemIndicator {
                     return;
                 try {
                     const [ok, stdout] = p.communicate_utf8_finish(res);
-                    if (ok && stdout && stdout.trim()) {
-                        const parsed = JSON.parse(stdout.trim());
-                        this._state = Object.assign({}, this._state, parsed);
-                        this._syncUI();
+                    const trimmed = ok && stdout ? stdout.trim() : '';
+                    if (trimmed) {
+                        if (trimmed !== this._lastRawJson) {
+                            const parsed = JSON.parse(trimmed);
+                            this._state = Object.assign({}, this._state, parsed);
+                            this._lastRawJson = trimmed;
+                            this._syncUI();
+                        }
+                        this._syncPolling();
                     }
                 } catch (e) {
                     logError(e, 'UsbNetSystemIndicator: failed to parse status');
@@ -277,11 +356,12 @@ class UsbNetSystemIndicator extends SystemIndicator {
         if (this._busy)
             return;
         if (!GLib.file_test(HELPER_PATH, GLib.FileTest.IS_EXECUTABLE)) {
-            Main.notify('USB 网络切换失败', '未找到 /usr/local/sbin/tb-usb-net.sh');
+            Main.notify('USB-C 模式切换失败', '未找到 /usr/local/sbin/tb-usb-net.sh');
             return;
         }
 
         this._busy = true;
+        this._lastRawJson = null;
         this._syncUI();
 
         try {
@@ -299,31 +379,40 @@ class UsbNetSystemIndicator extends SystemIndicator {
                         const msgMap = {
                             share: '已开启 USB 分享网络 (网关 10.42.43.1 · NCM + NAT)',
                             client: '已开启 USB 访问网络 (主机模式 · 自动 DHCP)',
-                            off: '已关闭 USB 网络',
+                            mtp: '已开启 MTP 文件传输 (目录 /srv/TB710FU-USB)',
+                            'iso-auto': '已挂载虚拟启动盘 ISO (USB 3.0 CD-ROM)',
+                            serial: '已开启 USB 串口调试 (/dev/ttyGS0)',
+                            off: '已关闭 USB-C 功能模式',
                         };
-                        Main.notify('USB 网络', msgMap[mode] || `已切换至 ${mode}`);
+                        Main.notify('USB-C 模式', msgMap[mode] || `已切换至 ${mode}`);
                     } else {
                         const errText = (stderr || '').trim() || '请确认已配置 sudo 免密权限';
-                        Main.notify('USB 网络切换失败', errText);
+                        Main.notify('USB-C 模式切换失败', errText);
                     }
                 } catch (e) {
-                    Main.notify('USB 网络切换异常', e.message);
+                    Main.notify('USB-C 模式切换异常', e.message);
                 }
                 this._refreshStatus();
             });
         } catch (e) {
             this._busy = false;
-            Main.notify('USB 网络切换异常', e.message);
+            Main.notify('USB-C 模式切换异常', e.message);
             this._syncUI();
         }
     }
 
     destroy() {
         this._destroyed = true;
-        if (this._pollId) {
-            GLib.Source.remove(this._pollId);
-            this._pollId = 0;
+        if (this._toggle?.menu && this._toggleMenuOpenId) {
+            this._toggle.menu.disconnect(this._toggleMenuOpenId);
+            this._toggleMenuOpenId = 0;
         }
+        if (this._qsMenu && this._qsOpenId) {
+            this._qsMenu.disconnect(this._qsOpenId);
+            this._qsOpenId = 0;
+        }
+        this._qsMenu = null;
+        this._stopPolling();
         this._toggle?.destroy();
         this._toggle = null;
         super.destroy();

@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""tb-gpu-top — Zero-dependency real-time Adreno (msm) GPU monitor for Lenovo TB710FU."""
+
+import argparse
+import collections
+import glob
+import json
+import os
+import select
+import shutil
+import signal
+import sys
+import termios
+import time
+import tty
+import unicodedata
+
+# ANSI helpers
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+MAGENTA = "\033[35m"
+WHITE = "\033[97m"
+CLEAR_SCREEN = "\033[2J\033[H"
+ALT_ON = "\033[?1049h\033[?25l"
+ALT_OFF = "\033[?25h\033[?1049l"
+
+SPARK_BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def read_text(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def find_gpu_devfreq():
+    candidates = sorted(glob.glob("/sys/class/devfreq/*gpu*"))
+    if candidates:
+        return candidates[0]
+    fallback = "/sys/devices/platform/soc@0/3d00000.gpu/devfreq/3d00000.gpu"
+    return fallback if os.path.isdir(fallback) else None
+
+
+def detect_gpu_name(devfreq_dir):
+    if devfreq_dir:
+        uevent = read_text(os.path.join(devfreq_dir, "device", "uevent"))
+        for line in uevent.splitlines():
+            if line.startswith("OF_COMPATIBLE_0="):
+                compat = line.split("=", 1)[1]
+                if "43051401" in compat or "430514" in compat:
+                    return "Qualcomm Adreno 750 (SM8650 / Turnip msm)"
+                return f"Qualcomm Adreno ({compat})"
+    return "Qualcomm Adreno GPU (msm)"
+
+
+def read_mem_total_kib():
+    for line in read_text("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return 0
+
+
+def read_devfreq(devfreq_dir):
+    if not devfreq_dir:
+        return {"cur_mhz": 0.0, "min_mhz": 0.0, "max_mhz": 0.0, "governor": "n/a", "opps": []}
+    cur = int(read_text(os.path.join(devfreq_dir, "cur_freq"), "0") or 0)
+    minf = int(read_text(os.path.join(devfreq_dir, "min_freq"), "0") or 0)
+    maxf = int(read_text(os.path.join(devfreq_dir, "max_freq"), "0") or 0)
+    gov = read_text(os.path.join(devfreq_dir, "governor"), "unknown")
+    avail = read_text(os.path.join(devfreq_dir, "available_frequencies"))
+    opps = sorted({int(x) for x in avail.split() if x.isdigit()})
+    step_idx = None
+    if opps and cur in opps:
+        step_idx = opps.index(cur) + 1
+    return {
+        "cur_hz": cur,
+        "max_hz": maxf,
+        "cur_mhz": cur / 1e6,
+        "min_mhz": minf / 1e6,
+        "max_mhz": maxf / 1e6,
+        "governor": gov,
+        "step_idx": step_idx,
+        "step_total": len(opps),
+    }
+
+
+_GPU_THERMAL_ZONES = None
+
+
+def read_gpu_thermals():
+    global _GPU_THERMAL_ZONES
+    if _GPU_THERMAL_ZONES is None:
+        discovered = []
+        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            ztype = read_text(os.path.join(z, "type"))
+            if "gpu" in ztype.lower():
+                short = ztype.replace("-thermal", "")
+                discovered.append((short, os.path.join(z, "temp")))
+        discovered.sort(key=lambda x: x[0])
+        _GPU_THERMAL_ZONES = discovered
+    zones = []
+    for short, temp_path in _GPU_THERMAL_ZONES:
+        raw = read_text(temp_path)
+        try:
+            zones.append((short, int(raw) / 1000.0))
+        except ValueError:
+            pass
+    return zones
+
+
+def parse_size_kib(val_str):
+    parts = val_str.split()
+    if not parts:
+        return 0.0
+    try:
+        num = float(parts[0])
+    except ValueError:
+        return 0.0
+    unit = parts[1] if len(parts) > 1 else "B"
+    if unit in ("B",):
+        return num / 1024.0
+    if unit in ("KiB", "kB", "KB"):
+        return num
+    if unit in ("MiB", "MB"):
+        return num * 1024.0
+    if unit in ("GiB", "GB"):
+        return num * 1024.0 * 1024.0
+    return num
+
+
+FULL_RESCAN_INTERVAL_S = 60.0
+DRM_FD_REFRESH_INTERVAL_S = 20.0
+
+
+def new_client_cache():
+    return {
+        "known_pids": set(),
+        "drm_fds": {},
+        "last_full_scan": 0.0,
+        "last_drm_fd_refresh": 0.0,
+    }
+
+
+def _scan_pid_fds(pid_str, fds, clients):
+    pid = int(pid_str)
+    fd_dir = f"/proc/{pid_str}/fd"
+    comm = None
+    found_drm_fds = set()
+    stale_fd = False
+    for fd in fds:
+        try:
+            tgt = os.readlink(f"{fd_dir}/{fd}")
+            if not tgt.startswith("/dev/dri/"):
+                stale_fd = True
+                continue
+            with open(f"/proc/{pid_str}/fdinfo/{fd}", "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            if "drm-driver:\tmsm" not in txt:
+                continue
+            found_drm_fds.add(fd)
+            data = {}
+            for line in txt.splitlines():
+                if ":\t" in line:
+                    k, v = line.split(":\t", 1)
+                    data[k.strip()] = v.strip()
+            cid_str = data.get("drm-client-id")
+            if not cid_str or not cid_str.isdigit():
+                continue
+            cid = int(cid_str)
+            if comm is None:
+                comm = read_text(f"/proc/{pid_str}/comm", f"pid-{pid}")
+            engine_ns = 0
+            eng_str = data.get("drm-engine-gpu", "")
+            if eng_str.endswith(" ns"):
+                try:
+                    engine_ns = int(eng_str[:-3].strip())
+                except ValueError:
+                    pass
+            cycles = 0
+            cyc_str = data.get("drm-cycles-gpu", "")
+            if cyc_str.isdigit():
+                cycles = int(cyc_str)
+            maxfreq = 0
+            mf_str = data.get("drm-maxfreq-gpu", "")
+            if mf_str.endswith(" Hz"):
+                try:
+                    maxfreq = int(mf_str[:-3].strip())
+                except ValueError:
+                    pass
+            res_kib = parse_size_kib(data.get("drm-resident-memory", "0"))
+            tot_kib = parse_size_kib(data.get("drm-total-memory", "0"))
+            shr_kib = parse_size_kib(data.get("drm-shared-memory", "0"))
+
+            # Deduplicate globally by drm-client-id (inherited fds share the same client-id;
+            # prefer the lowest PID = original owning process).
+            prev = clients.get(cid)
+            if prev is None or pid < prev["pid"]:
+                clients[cid] = {
+                    "cid": cid,
+                    "pid": pid,
+                    "comm": comm,
+                    "engine_ns": engine_ns,
+                    "cycles": cycles,
+                    "maxfreq_hz": maxfreq,
+                    "res_kib": res_kib,
+                    "tot_kib": tot_kib,
+                    "shr_kib": shr_kib,
+                }
+        except OSError:
+            stale_fd = True
+            continue
+    return found_drm_fds, stale_fd
+
+
+def scan_msm_clients(cache=None):
+    """Return {client_id: dict(pid, comm, engine_ns, cycles, maxfreq_hz, res_kib, tot_kib, shared_kib)}."""
+    clients = {}
+    cur_pids = {p for p in os.listdir("/proc") if p.isdigit()}
+
+    if cache is None:
+        for pid_str in cur_pids:
+            try:
+                fds = os.listdir(f"/proc/{pid_str}/fd")
+            except OSError:
+                continue
+            _scan_pid_fds(pid_str, fds, clients)
+        return clients
+
+    now = time.monotonic()
+    drm_fds = cache["drm_fds"]
+    for dead in [p for p in drm_fds if p not in cur_pids]:
+        del drm_fds[dead]
+
+    do_full = (not cache["known_pids"]) or ((now - cache["last_full_scan"]) >= FULL_RESCAN_INTERVAL_S)
+    do_fd_refresh = do_full or ((now - cache["last_drm_fd_refresh"]) >= DRM_FD_REFRESH_INTERVAL_S)
+
+    if do_full:
+        scan_pids = cur_pids
+        cache["last_full_scan"] = now
+        cache["last_drm_fd_refresh"] = now
+    else:
+        new_pids = cur_pids - cache["known_pids"]
+        scan_pids = new_pids | set(drm_fds.keys())
+        if do_fd_refresh:
+            cache["last_drm_fd_refresh"] = now
+
+    for pid_str in scan_pids:
+        cached_fds = drm_fds.get(pid_str)
+        if cached_fds and not do_fd_refresh:
+            found, stale = _scan_pid_fds(pid_str, cached_fds, clients)
+            if stale:
+                try:
+                    fds = os.listdir(f"/proc/{pid_str}/fd")
+                except OSError:
+                    drm_fds.pop(pid_str, None)
+                    continue
+                found, _ = _scan_pid_fds(pid_str, fds, clients)
+        else:
+            try:
+                fds = os.listdir(f"/proc/{pid_str}/fd")
+            except OSError:
+                drm_fds.pop(pid_str, None)
+                continue
+            found, _ = _scan_pid_fds(pid_str, fds, clients)
+
+        if found:
+            drm_fds[pid_str] = found
+        else:
+            drm_fds.pop(pid_str, None)
+
+    cache["known_pids"] = cur_pids
+    return clients
+
+
+def pct_color(pct, use_color=True):
+    if not use_color:
+        return ""
+    if pct >= 80.0:
+        return RED
+    if pct >= 45.0:
+        return YELLOW
+    return GREEN
+
+
+def temp_color(temp_c, use_color=True):
+    if not use_color:
+        return ""
+    if temp_c >= 68.0:
+        return RED
+    if temp_c >= 52.0:
+        return YELLOW
+    return GREEN
+
+
+def make_bar(pct, width=28, use_color=True):
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round((pct / 100.0) * width))
+    bar = "█" * filled + "░" * (width - filled)
+    if not use_color:
+        return f"[{bar}]"
+    return f"{DIM}[{RESET}{pct_color(pct, True)}{bar}{RESET}{DIM}]{RESET}"
+
+
+def make_sparkline(values, width=48, use_color=True):
+    tail = list(values)[-width:]
+    pad = " " * max(0, width - len(tail))
+    chars = []
+    for v in tail:
+        idx = int(round(max(0.0, min(100.0, v)) / 100.0 * (len(SPARK_BLOCKS) - 1)))
+        ch = SPARK_BLOCKS[idx]
+        if use_color:
+            chars.append(f"{pct_color(v, True)}{ch}{RESET}")
+        else:
+            chars.append(ch)
+    return pad + "".join(chars)
+
+
+def fmt_mem(kib):
+    if kib >= 1024 * 1024:
+        return f"{kib / (1024 * 1024):.2f} GiB"
+    return f"{kib / 1024.0:.1f} MiB"
+
+
+def disp_width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def pad_l(text, width):
+    return text + " " * max(0, width - disp_width(text))
+
+
+def pad_r(text, width):
+    return " " * max(0, width - disp_width(text)) + text
+
+
+def compute_snapshot(devfreq_dir, mem_total_kib, prev_clients, prev_ts, client_cache=None):
+    now = time.monotonic()
+    cur_clients = scan_msm_clients(cache=client_cache)
+    df = read_devfreq(devfreq_dir)
+    thermals = read_gpu_thermals()
+
+    dt_s = max(1e-6, now - prev_ts) if prev_ts is not None else None
+    dt_ns = dt_s * 1e9 if dt_s is not None else None
+
+    total_busy_pct = 0.0
+    total_scaled_pct = 0.0
+    total_res_kib = 0.0
+    total_tot_kib = 0.0
+
+    # Aggregate per PID
+    proc_map = {}
+    for cid, c in cur_clients.items():
+        total_res_kib += c["res_kib"]
+        total_tot_kib += c["tot_kib"]
+
+        busy_pct = 0.0
+        scaled_pct = 0.0
+        if prev_clients is not None and dt_ns is not None and cid in prev_clients:
+            pc = prev_clients[cid]
+            d_eng = c["engine_ns"] - pc["engine_ns"]
+            if 0 <= d_eng <= dt_ns * 1.5:
+                busy_pct = (d_eng / dt_ns) * 100.0
+            d_cyc = c["cycles"] - pc["cycles"]
+            maxf = c["maxfreq_hz"] or df.get("max_hz", 0)
+            if maxf > 0 and d_cyc >= 0:
+                scaled_pct = (d_cyc / (maxf * dt_s)) * 100.0
+
+        total_busy_pct += busy_pct
+        total_scaled_pct += scaled_pct
+
+        pid = c["pid"]
+        entry = proc_map.get(pid)
+        if entry is None:
+            entry = {
+                "pid": pid,
+                "comm": c["comm"],
+                "gpu_pct": 0.0,
+                "scaled_pct": 0.0,
+                "res_kib": 0.0,
+                "tot_kib": 0.0,
+                "clients": 0,
+            }
+            proc_map[pid] = entry
+        entry["gpu_pct"] += busy_pct
+        entry["scaled_pct"] += scaled_pct
+        entry["res_kib"] += c["res_kib"]
+        entry["tot_kib"] += c["tot_kib"]
+        entry["clients"] += 1
+
+    total_busy_pct = min(100.0, total_busy_pct)
+    total_scaled_pct = min(100.0, total_scaled_pct)
+    procs = sorted(proc_map.values(), key=lambda x: (-x["gpu_pct"], -x["res_kib"], x["pid"]))
+
+    peak_temp = max((t for _, t in thermals), default=0.0)
+    avg_temp = sum(t for _, t in thermals) / len(thermals) if thermals else 0.0
+    freq_pct = (df["cur_mhz"] / df["max_mhz"] * 100.0) if df["max_mhz"] > 0 else 0.0
+    mem_pct = (total_res_kib / mem_total_kib * 100.0) if mem_total_kib > 0 else 0.0
+
+    snap = {
+        "timestamp": time.strftime("%H:%M:%S"),
+        "busy_pct": round(total_busy_pct, 1),
+        "scaled_pct": round(total_scaled_pct, 1),
+        "freq_mhz": round(df["cur_mhz"], 1),
+        "min_freq_mhz": round(df["min_mhz"], 1),
+        "max_freq_mhz": round(df["max_mhz"], 1),
+        "freq_pct": round(freq_pct, 1),
+        "governor": df["governor"],
+        "step_idx": df.get("step_idx"),
+        "step_total": df.get("step_total"),
+        "res_kib": round(total_res_kib, 1),
+        "tot_kib": round(total_tot_kib, 1),
+        "mem_total_kib": mem_total_kib,
+        "mem_pct": round(mem_pct, 1),
+        "peak_temp_c": round(peak_temp, 1),
+        "avg_temp_c": round(avg_temp, 1),
+        "thermals": [{"name": n, "temp_c": round(t, 1)} for n, t in thermals],
+        "active_clients": len(cur_clients),
+        "processes": [
+            {
+                "pid": p["pid"],
+                "comm": p["comm"],
+                "gpu_pct": round(min(100.0, p["gpu_pct"]), 1),
+                "res_kib": round(p["res_kib"], 1),
+                "tot_kib": round(p["tot_kib"], 1),
+                "clients": p["clients"],
+            }
+            for p in procs
+        ],
+    }
+    return snap, cur_clients, now
+
+
+def render_frame(gpu_name, snap, hist_busy, hist_freq, peaks, interval, paused, use_color=True):
+    term = shutil.get_terminal_size((96, 30))
+    cols = max(68, min(120, term.columns))
+    rows = max(20, term.lines)
+
+    b = BOLD if use_color else ""
+    d = DIM if use_color else ""
+    c = CYAN if use_color else ""
+    m = MAGENTA if use_color else ""
+    r = RESET if use_color else ""
+    w = WHITE if use_color else ""
+
+    bar_w = max(18, min(32, cols - 50))
+    spark_w = max(24, min(64, cols - 26))
+    sep = f"{d}{'─' * (cols - 2)}{r}"
+
+    lines = []
+    status_tag = f" {YELLOW}[PAUSED]{r}" if (paused and use_color) else (" [PAUSED]" if paused else "")
+    lines.append(
+        f"{b}{c}󰢮  {gpu_name}{r}{status_tag}  "
+        f"{d}| {snap['timestamp']} | {interval:.2f}s | {snap['active_clients']} clients{r}"
+    )
+    lines.append(sep)
+
+    # Core gauges
+    step_str = f" (OPP {snap['step_idx']}/{snap['step_total']})" if snap["step_idx"] else ""
+    lines.append(
+        f"  {b}GPU 负载{r}  {make_bar(snap['busy_pct'], bar_w, use_color)} "
+        f"{pct_color(snap['busy_pct'], use_color)}{b}{snap['busy_pct']:5.1f}%{r}  "
+        f"{d}(满频等效 {snap['scaled_pct']:4.1f}% | 峰值 {peaks['busy']:.1f}%){r}"
+    )
+    lines.append(
+        f"  {b}核心频率{r}  {make_bar(snap['freq_pct'], bar_w, use_color)} "
+        f"{w}{b}{snap['freq_mhz']:5.0f}{r} / {snap['max_freq_mhz']:.0f} MHz{d}{step_str} [{snap['governor']}]{r}"
+    )
+    lines.append(
+        f"  {b}UMA 显存{r}  {make_bar(snap['mem_pct'], bar_w, use_color)} "
+        f"{m}{b}{fmt_mem(snap['res_kib']):>9}{r} {d}常驻 / {fmt_mem(snap['tot_kib'])} 分配 (共 {fmt_mem(snap['mem_total_kib'])}){r}"
+    )
+
+    # Thermals
+    tc = temp_color(snap["peak_temp_c"], use_color)
+    zone_str = "  ".join(f"{z['name']}:{z['temp_c']:.1f}°C" for z in snap["thermals"])
+    lines.append(
+        f"  {b}GPU 温度{r}  峰值 {tc}{b}{snap['peak_temp_c']:.1f}°C{r}  "
+        f"{d}均值 {snap['avg_temp_c']:.1f}°C (历史峰值 {peaks['temp']:.1f}°C){r}"
+    )
+    if zone_str:
+        lines.append(f"            {d}{zone_str}{r}")
+
+    lines.append(sep)
+
+    # History sparklines
+    if hist_busy:
+        lines.append(f"  {b}负载曲线{r}  {d}[{r}{make_sparkline(hist_busy, spark_w, use_color)}{d}]{r} {snap['busy_pct']:5.1f}%")
+        lines.append(f"  {b}频率曲线{r}  {d}[{r}{make_sparkline(hist_freq, spark_w, use_color)}{d}]{r} {snap['freq_mhz']:5.0f} MHz")
+        lines.append(sep)
+
+    # Process table
+    hdr = (
+        f"  {b}{pad_r('PID', 7)}  {pad_l('进程名', 22)}  "
+        f"{pad_r('GPU%', 6)}  {pad_r('常驻显存', 10)}  "
+        f"{pad_r('总分配', 10)}  {pad_r('客户端', 6)}{r}"
+    )
+    lines.append(hdr)
+    max_proc_rows = max(4, rows - len(lines) - 3)
+    shown = [p for p in snap["processes"] if p["gpu_pct"] > 0 or p["res_kib"] > 0 or p["tot_kib"] > 0][:max_proc_rows]
+    if not shown:
+        lines.append(f"  {d}(当前无活跃 GPU 渲染进程){r}")
+    else:
+        for p in shown:
+            pc = pct_color(p["gpu_pct"], use_color)
+            name = p["comm"][:22]
+            lines.append(
+                f"  {p['pid']:>7}  {pad_l(name, 22)}  "
+                f"{pc}{p['gpu_pct']:>5.1f}%{r}  "
+                f"{fmt_mem(p['res_kib']):>10}  {fmt_mem(p['tot_kib']):>10}  {p['clients']:>6}"
+            )
+
+    lines.append(sep)
+    lines.append(f"  {d}快捷键: [q] 退出  [p] 暂停/继续  [r] 重置峰值  [+/-] 调速 ({interval:.2f}s){r}")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Real-time Adreno (msm) GPU monitor for TB710FU")
+    parser.add_argument("-i", "--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
+    parser.add_argument("-1", "--once", action="store_true", help="Sample once and print a single formatted frame")
+    parser.add_argument("--json", action="store_true", help="Sample once and print JSON telemetry")
+    parser.add_argument("--stream", action="store_true", help="Continuously emit single-line JSON telemetry")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    args = parser.parse_args()
+
+    interval = max(0.25, min(60.0, args.interval))
+    devfreq_dir = find_gpu_devfreq()
+    gpu_name = detect_gpu_name(devfreq_dir)
+    mem_total_kib = read_mem_total_kib()
+    use_color = (not args.no_color) and sys.stdout.isatty()
+
+    if args.stream:
+        running = True
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        prev_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+        def _stop(_sig, _frm):
+            nonlocal running
+            running = False
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+        client_cache = new_client_cache()
+        try:
+            _, prev_c, prev_t = compute_snapshot(devfreq_dir, mem_total_kib, None, None, client_cache=client_cache)
+            select.select([wake_r], [], [], min(interval, 0.4))
+            while running:
+                snap, prev_c, prev_t = compute_snapshot(devfreq_dir, mem_total_kib, prev_c, prev_t, client_cache=client_cache)
+                snap["gpu_name"] = gpu_name
+                try:
+                    sys.stdout.write(json.dumps(snap, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    break
+                deadline = time.monotonic() + interval
+                while running:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        rlist, _, _ = select.select([wake_r], [], [], rem)
+                    except InterruptedError:
+                        continue
+                    if rlist:
+                        try:
+                            os.read(wake_r, 64)
+                        except BlockingIOError:
+                            pass
+        finally:
+            signal.set_wakeup_fd(prev_wakeup_fd)
+            os.close(wake_r)
+            os.close(wake_w)
+        return
+
+    if args.once or args.json:
+        _, c0, t0 = compute_snapshot(devfreq_dir, mem_total_kib, None, None)
+        time.sleep(min(interval, 1.0))
+        snap, _, _ = compute_snapshot(devfreq_dir, mem_total_kib, c0, t0)
+        snap["gpu_name"] = gpu_name
+        if args.json:
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        else:
+            peaks = {"busy": snap["busy_pct"], "temp": snap["peak_temp_c"]}
+            print(render_frame(gpu_name, snap, [], [], peaks, interval, False, use_color=use_color))
+        return
+
+    # Interactive TUI mode
+    hist_busy = collections.deque(maxlen=80)
+    hist_freq = collections.deque(maxlen=80)
+    peaks = {"busy": 0.0, "temp": 0.0}
+    paused = False
+    running = True
+
+    def handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    stdin_fd = sys.stdin.fileno()
+    is_tty = os.isatty(stdin_fd)
+    old_tty = termios.tcgetattr(stdin_fd) if is_tty else None
+
+    try:
+        if is_tty:
+            tty.setcbreak(stdin_fd)
+            sys.stdout.write(ALT_ON)
+            sys.stdout.flush()
+
+        client_cache = new_client_cache()
+        snap, prev_clients, prev_ts = compute_snapshot(devfreq_dir, mem_total_kib, None, None, client_cache=client_cache)
+        time.sleep(0.3)
+
+        while running:
+            if not paused:
+                snap, prev_clients, prev_ts = compute_snapshot(devfreq_dir, mem_total_kib, prev_clients, prev_ts, client_cache=client_cache)
+                hist_busy.append(snap["busy_pct"])
+                hist_freq.append(snap["freq_pct"])
+                peaks["busy"] = max(peaks["busy"], snap["busy_pct"])
+                peaks["temp"] = max(peaks["temp"], snap["peak_temp_c"])
+
+            frame = render_frame(gpu_name, snap, hist_busy, hist_freq, peaks, interval, paused, use_color=True)
+            sys.stdout.write(CLEAR_SCREEN + frame + "\n")
+            sys.stdout.flush()
+
+            deadline = time.monotonic() + interval
+            while running:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if is_tty:
+                    rlist, _, _ = select.select([stdin_fd], [], [], min(rem, 0.1))
+                    if rlist:
+                        ch = os.read(stdin_fd, 1).decode("utf-8", errors="ignore")
+                        if ch in ("q", "Q", "\x03"):
+                            running = False
+                            break
+                        elif ch in ("p", "P", " "):
+                            paused = not paused
+                            break
+                        elif ch in ("r", "R"):
+                            peaks = {"busy": snap["busy_pct"], "temp": snap["peak_temp_c"]}
+                            hist_busy.clear()
+                            hist_freq.clear()
+                            break
+                        elif ch in ("+", "="):
+                            interval = max(0.25, round(interval - 0.25, 2))
+                            break
+                        elif ch in ("-", "_"):
+                            interval = min(5.0, round(interval + 0.25, 2))
+                            break
+                else:
+                    time.sleep(min(rem, 0.1))
+    finally:
+        if is_tty and old_tty is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+            sys.stdout.write(ALT_OFF)
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

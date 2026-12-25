@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 17: On-Demand GNOME Remote Desktop (RDP 3389) Controller.
+
+Strictly on-demand: keeps gnome-remote-desktop.service disabled at boot (zero idle RAM/CPU)
+and exposes clean start/stop/toggle/status JSON with LAN & Tailscale RDP addresses.
+"""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+UNIT = "gnome-remote-desktop.service"
+AUTOSTART_LINK = Path.home() / ".config/systemd/user/gnome-session.target.wants" / UNIT
+
+
+def run(cmd: list[str], timeout: int = 8) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def is_autostart_enabled() -> bool:
+    ok, out, _ = run(["systemctl", "--user", "is-enabled", UNIT])
+    return (ok and out == "enabled") or AUTOSTART_LINK.is_symlink()
+
+
+def disable_autostart() -> None:
+    run(["systemctl", "--user", "disable", UNIT], timeout=8)
+    try:
+        if AUTOSTART_LINK.is_symlink() or AUTOSTART_LINK.exists():
+            AUTOSTART_LINK.unlink()
+    except OSError:
+        pass
+
+
+def get_ips() -> dict:
+    res = {"lan": "", "tailscale": "", "usb": ""}
+    ok, out, _ = run(["ip", "-4", "-br", "addr"], timeout=4)
+    if not ok:
+        return res
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        iface = parts[0]
+        ip = parts[2].split("/")[0]
+        if iface == "wlp1s0":
+            res["lan"] = ip
+        elif iface == "tailscale0":
+            res["tailscale"] = ip
+        elif iface == "usb0":
+            res["usb"] = ip
+    return res
+
+
+def get_status() -> dict:
+    ok_act, out_act, _ = run(["systemctl", "--user", "is-active", "gnome-remote-desktop.service"])
+    running = ok_act and out_act == "active"
+    ok_g, out_g, _ = run(["grdctl", "status"])
+    port = 3389
+    rdp_enabled = False
+    tls_fp = ""
+    if ok_g and out_g:
+        m_p = re.search(r"Port:\s*(\d+)", out_g)
+        if m_p:
+            port = int(m_p.group(1))
+        rdp_enabled = "Status: enabled" in out_g
+        m_fp = re.search(r"TLS fingerprint:\s*([0-9a-fA-F:]+)", out_g)
+        if m_fp:
+            tls_fp = m_fp.group(1)[:23] + "…"
+    ips = get_ips()
+    return {
+        "running": running,
+        "rdp_enabled": rdp_enabled,
+        "autostart": is_autostart_enabled(),
+        "port": port,
+        "lan_ip": ips["lan"],
+        "tailscale_ip": ips["tailscale"],
+        "usb_ip": ips["usb"],
+        "rdp_lan": f"{ips['lan']}:{port}" if ips["lan"] else "",
+        "rdp_tailscale": f"{ips['tailscale']}:{port}" if ips["tailscale"] else "",
+        "tls_fp": tls_fp,
+    }
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return 0
+    if cmd == "on":
+        run(["grdctl", "rdp", "enable"])
+        # Keep strictly on-demand: never leave gnome-session autostart symlink behind
+        disable_autostart()
+        ok, _, err = run(["systemctl", "--user", "start", UNIT], timeout=10)
+        if not ok:
+            print(err or "启动 gnome-remote-desktop 失败", file=sys.stderr)
+            return 1
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return 0
+    if cmd == "off":
+        ok, _, err = run(["systemctl", "--user", "stop", UNIT], timeout=10)
+        disable_autostart()
+        run(["grdctl", "rdp", "disable"])
+        if not ok:
+            print(err or "停止 gnome-remote-desktop 失败", file=sys.stderr)
+            return 1
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return 0
+    if cmd == "toggle":
+        st = get_status()
+        sys.argv[1] = "off" if st["running"] else "on"
+        return main()
+    print("Usage: tb-rdp [status|on|off|toggle]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

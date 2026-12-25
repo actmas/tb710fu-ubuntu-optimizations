@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""TB710FU hardware battery charge-limit & current-limit controller (Wave 9 cold-boot PMIC-Glink fix)."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+BAT = Path("/sys/class/power_supply/battery")
+USB = Path("/sys/class/power_supply/qcom-battmgr-usb")
+CONF_DIR = Path("/etc/tb710fu")
+CONF_FILE = CONF_DIR / "charge-limit.conf"
+
+DEFAULT_MAX_CURRENT_UA = 12300000
+COOL_CURRENT_UA = 3000000
+RESTORE_RETRIES = 15
+RESTORE_RETRY_DELAY_S = 0.5
+
+
+def read_text(p: Path, default: str = "") -> str:
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return default
+
+
+def read_int(p: Path, default: int = 0) -> int:
+    try:
+        return int(p.read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        sys.exit("Root privileges required")
+
+
+def load_conf() -> dict:
+    cfg = {"mode": "unset", "end": 80, "start": 70, "current_ua": DEFAULT_MAX_CURRENT_UA}
+    if CONF_FILE.is_file():
+        for line in CONF_FILE.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k == "mode":
+                cfg["mode"] = v
+            elif k in ("end", "start", "current_ua"):
+                try:
+                    cfg[k] = int(v)
+                except ValueError:
+                    pass
+    return cfg
+
+
+def save_conf(mode: str, end: int, start: int, current_ua: int) -> None:
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONF_FILE.with_suffix(".tmp")
+    tmp.write_text(
+        "# TB710FU hardware battery charge limit configuration\n"
+        f"mode={mode}\n"
+        f"end={end}\n"
+        f"start={start}\n"
+        f"current_ua={current_ua}\n"
+    )
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF_FILE)
+
+
+def write_sysfs(p: Path, val: str) -> None:
+    p.write_text(val + "\n")
+
+
+def apply_hardware(end: int, start: int, current_ua: int, bat_dir: Path = BAT) -> None:
+    if not (55 <= end <= 100):
+        raise ValueError("end threshold must be between 55 and 100")
+    if start > end - 5:
+        start = max(50, end - 5)
+    if not (50 <= start <= 95):
+        raise ValueError("start threshold must be between 50 and 95")
+    max_hw = read_int(bat_dir / "constant_charge_current_max", DEFAULT_MAX_CURRENT_UA)
+    if max_hw <= 0:
+        max_hw = DEFAULT_MAX_CURRENT_UA
+    current_ua = max(500000, min(max_hw, current_ua))
+
+    start_p = bat_dir / "charge_control_start_threshold"
+    end_p = bat_dir / "charge_control_end_threshold"
+    cur_end = read_int(end_p, -1)
+
+    # Wave 9 fix: ALWAYS write thresholds unconditionally!
+    # On Linux 7.2 qcom_battmgr.c, cold boot populates sysfs start/end from NVMEM cache
+    # WITHOUT sending BATTMGR_CHG_CTRL_LIMIT_EN (enable=1) over PMIC-Glink to ADSP/PMIC.
+    # Skipping the write when cur_start==start and cur_end==end leaves charging unthrottled at 100%.
+    if cur_end > 0 and start >= cur_end:
+        write_sysfs(end_p, str(end))
+        write_sysfs(start_p, str(start))
+        write_sysfs(end_p, str(end))
+    else:
+        write_sysfs(start_p, str(start))
+        write_sysfs(end_p, str(end))
+
+    cc_p = bat_dir / "constant_charge_current"
+    if cc_p.exists():
+        try:
+            if read_int(cc_p, -1) != current_ua:
+                write_sysfs(cc_p, str(current_ua))
+        except OSError:
+            pass
+
+
+def apply_hardware_with_retry(
+    end: int,
+    start: int,
+    current_ua: int,
+    bat_dir: Path = BAT,
+    retries: int = RESTORE_RETRIES,
+    delay_s: float = RESTORE_RETRY_DELAY_S,
+    sleep_fn=time.sleep,
+) -> int:
+    """Retry transient PMIC-Glink -EAGAIN/-EBUSY/-ETIMEDOUT errors at early boot."""
+    last_exc = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            apply_hardware(end, start, current_ua, bat_dir=bat_dir)
+            return attempt
+        except OSError as exc:
+            last_exc = exc
+            if attempt < retries:
+                sleep_fn(delay_s)
+    raise last_exc
+
+
+def print_status() -> None:
+    cfg = load_conf()
+    cap = read_int(BAT / "capacity", -1)
+    status = read_text(BAT / "status", "Unknown")
+    start = read_int(BAT / "charge_control_start_threshold", 0)
+    end = read_int(BAT / "charge_control_end_threshold", 0)
+    volt_uv = read_int(BAT / "voltage_now", 0)
+    curr_ua = read_int(BAT / "current_now", 0)
+    cc_ua = read_int(BAT / "constant_charge_current", 0)
+    cc_max_ua = read_int(BAT / "constant_charge_current_max", DEFAULT_MAX_CURRENT_UA)
+    temp_d = read_int(BAT / "temp", 0)
+    cycles = read_int(BAT / "cycle_count", 0)
+    usb_online = read_int(USB / "online", 0) == 1
+    usb_v_uv = read_int(USB / "voltage_now", 0)
+    power_w = round((volt_uv * curr_ua) / 1e12, 2)
+
+    print(
+        json.dumps(
+            {
+                "mode": cfg["mode"],
+                "configured_end": cfg["end"],
+                "configured_start": cfg["start"],
+                "configured_current_ma": cfg["current_ua"] // 1000,
+                "capacity": cap,
+                "status": status,
+                "start_threshold": start,
+                "end_threshold": end,
+                "voltage_v": round(volt_uv / 1e6, 3),
+                "current_ma": round(curr_ua / 1000.0, 1),
+                "power_w": power_w,
+                "charge_current_limit_ma": cc_ua // 1000,
+                "charge_current_max_ma": cc_max_ua // 1000,
+                "temp_c": round(temp_d / 10.0, 1),
+                "cycle_count": cycles,
+                "usb_online": usb_online,
+                "usb_voltage_v": round(usb_v_uv / 1e6, 2),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+
+    if cmd == "status":
+        print_status()
+        return 0
+
+    if cmd == "restore":
+        require_root()
+        if not CONF_FILE.is_file():
+            return 0
+        cfg = load_conf()
+        if cfg["mode"] == "unset":
+            return 0
+        apply_hardware_with_retry(cfg["end"], cfg["start"], cfg["current_ua"])
+        print_status()
+        return 0
+
+    if cmd == "set":
+        require_root()
+        if len(args) < 2:
+            sys.exit("Usage: tb-charge-ctl set <desk|full|cool|limit90|limit <end> [start]|current <mA>>")
+        sub = args[1]
+        max_hw = read_int(BAT / "constant_charge_current_max", DEFAULT_MAX_CURRENT_UA)
+        if max_hw <= 0:
+            max_hw = DEFAULT_MAX_CURRENT_UA
+        if sub == "desk":
+            end, start, cur, mode = 80, 70, max_hw, "desk"
+        elif sub == "full":
+            end, start, cur, mode = 100, 95, max_hw, "full"
+        elif sub == "cool":
+            end, start, cur, mode = 80, 70, COOL_CURRENT_UA, "cool"
+        elif sub == "limit90":
+            end, start, cur, mode = 90, 85, max_hw, "limit90"
+        elif sub == "limit":
+            if len(args) < 3:
+                sys.exit("Usage: tb-charge-ctl set limit <55..100> [start]")
+            end = int(args[2])
+            start = int(args[3]) if len(args) >= 4 else max(50, end - 10)
+            cfg = load_conf()
+            cur = cfg["current_ua"]
+            mode = f"custom-{end}"
+        elif sub == "current":
+            if len(args) < 3:
+                sys.exit("Usage: tb-charge-ctl set current <500..12300 mA>")
+            cur = int(args[2]) * 1000
+            cfg = load_conf()
+            end, start = cfg["end"], cfg["start"]
+            mode = cfg["mode"] if cfg["mode"] != "unset" else "desk"
+        else:
+            sys.exit(f"Unknown mode: {sub}")
+
+        apply_hardware(end, start, cur)
+        save_conf(mode, end, start, cur)
+        print_status()
+        return 0
+
+    sys.exit("Usage: tb-charge-ctl [status|restore|set <desk|full|cool|limit90|limit ...|current ...>]")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

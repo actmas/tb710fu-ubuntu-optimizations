@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# TB710FU Wave 14: USB-C Reverse Peripheral Backend (HID Keyboard+Mouse / UAC2 / UVC / MIDI)
+#   - Full 4-way USB Gadget mutex: stops tb-usb-net.sh, tb-usb-display, tb-usb-av-gadget,
+#     tb710fu-host.service, tb-ubuntu-usb-ncm.service, and unbinds any active UDC gadget.
+#   - Concurrent flock guard + strict 0660 + ACL permissions for the local desktop user on /dev/hidg*.
+#   - Supports `status --json` for native GUI integration.
+# Usage: sudo tb-usb-gadget-pro <hid|uac2|uvc|midi|off|status [--json]>
+set -euo pipefail
+
+GADGET="/sys/kernel/config/usb_gadget/g_pro"
+USB_ROLE_FILE="/sys/class/usb_role/a600000.usb-role-switch/role"
+STATE_DIR="/run/tb-usb-gadget-pro"
+LOCK_FILE="${STATE_DIR}/lock"
+STATE_FILE="/run/tb-usb-gadget-pro.mode"
+TARGET_USER="${TB_TARGET_USER:-${SUDO_USER:-}}"
+if [[ -z "$TARGET_USER" || "$TARGET_USER" == "root" ]]; then
+    TARGET_USER="$(awk -F: '$3>=1000 && $3<60000 {print $1; exit}' /etc/passwd)"
+fi
+
+require_root() {
+    [[ "${EUID:-$(id -u)}" -eq 0 ]] || { echo "Root privileges required" >&2; exit 1; }
+}
+
+acquire_lock() {
+    mkdir -p "$STATE_DIR"
+    exec 9>"$LOCK_FILE"
+    flock -w 15 9 || { echo "ERROR: 另一项 USB 操作正在进行" >&2; exit 1; }
+}
+
+unbind_gadget_dir() {
+    local gdir="$1"
+    if [[ -f "${gdir}/UDC" ]]; then
+        local cur
+        cur="$(cat "${gdir}/UDC" 2>/dev/null || true)"
+        if [[ -n "$cur" ]]; then
+            printf '\n' > "${gdir}/UDC" 2>/dev/null || true
+            sleep 0.25
+        fi
+    fi
+}
+
+cleanup_self() {
+    unbind_gadget_dir "$GADGET"
+    if [[ -d "$GADGET" ]]; then
+        rm -f "${GADGET}/configs/c.1/"* 2>/dev/null || true
+        find "${GADGET}/functions" -mindepth 2 -type l -delete 2>/dev/null || true
+        find "${GADGET}/functions" -depth -mindepth 1 -type d -exec rmdir {} + 2>/dev/null || true
+        rmdir "${GADGET}/configs/c.1/strings/0x409" "${GADGET}/configs/c.1" "${GADGET}/strings/0x409" "$GADGET" 2>/dev/null || true
+    fi
+    rm -f "$STATE_FILE"
+}
+
+teardown_competing_and_self() {
+    if [[ -x /usr/local/sbin/tb-usb-net.sh ]]; then
+        /usr/local/sbin/tb-usb-net.sh set off >/dev/null 2>&1 || true
+    fi
+    if [[ -d /sys/kernel/config/usb_gadget/g_display ]] && [[ -x /usr/local/sbin/tb-usb-display ]]; then
+        /usr/local/sbin/tb-usb-display off >/dev/null 2>&1 || true
+    fi
+    if [[ -d /sys/kernel/config/usb_gadget/g_av ]] && [[ -x /usr/local/sbin/tb-usb-av-gadget ]]; then
+        /usr/local/sbin/tb-usb-av-gadget off >/dev/null 2>&1 || true
+    fi
+    systemctl stop tb710fu-host.service tb-ubuntu-usb-ncm.service 2>/dev/null || true
+    for gdir in /sys/kernel/config/usb_gadget/*; do
+        [[ -d "$gdir" ]] && unbind_gadget_dir "$gdir"
+    done
+    cleanup_self
+}
+
+prep_udc() {
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+    modprobe libcomposite 2>/dev/null || true
+    if [[ -w "$USB_ROLE_FILE" ]]; then
+        printf 'device\n' > "$USB_ROLE_FILE" 2>/dev/null || true
+    fi
+    if [[ -x /usr/local/bin/tb-usbmode ]]; then
+        /usr/local/bin/tb-usbmode device >/dev/null 2>&1 || true
+    fi
+    local n=0 udc=""
+    while [[ "$n" -lt 20 ]]; do
+        udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+        [[ -n "$udc" ]] && break
+        sleep 0.25
+        n=$((n + 1))
+    done
+    [[ -n "$udc" ]] || { echo "No UDC available" >&2; exit 1; }
+    echo "$udc"
+}
+
+init_gadget_base() {
+    local product="$1" pid="${2:-0x0104}"
+    mkdir -p "${GADGET}/strings/0x409" "${GADGET}/configs/c.1/strings/0x409"
+    echo 0x1d6b > "${GADGET}/idVendor"
+    echo "$pid" > "${GADGET}/idProduct"
+    echo 0x0200 > "${GADGET}/bcdUSB"
+    echo "Lenovo" > "${GADGET}/strings/0x409/manufacturer"
+    echo "$product" > "${GADGET}/strings/0x409/product"
+    echo "tb710fu-pro" > "${GADGET}/strings/0x409/serialnumber"
+    echo "$product" > "${GADGET}/configs/c.1/strings/0x409/configuration"
+    echo 500 > "${GADGET}/configs/c.1/MaxPower" 2>/dev/null || true
+}
+
+mode_hid() {
+    require_root
+    acquire_lock
+    teardown_competing_and_self
+    modprobe usb_f_hid
+    local udc
+    udc="$(prep_udc)"
+    init_gadget_base "TB710FU USB HID Keyboard+Mouse" "0x0109"
+
+    # Standard 8-byte USB Boot Keyboard (/dev/hidg0) - works even in BIOS/UEFI!
+    mkdir -p "${GADGET}/functions/hid.usb0"
+    echo 1 > "${GADGET}/functions/hid.usb0/protocol"
+    echo 1 > "${GADGET}/functions/hid.usb0/subclass"
+    echo 8 > "${GADGET}/functions/hid.usb0/report_length"
+    printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x05\x75\x01\x05\x08\x19\x01\x29\x05\x91\x02\x95\x01\x75\x03\x91\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
+        > "${GADGET}/functions/hid.usb0/report_desc"
+
+    # Standard 4-byte Relative Mouse + Scroll Wheel (/dev/hidg1)
+    mkdir -p "${GADGET}/functions/hid.usb1"
+    echo 2 > "${GADGET}/functions/hid.usb1/protocol"
+    echo 1 > "${GADGET}/functions/hid.usb1/subclass"
+    echo 4 > "${GADGET}/functions/hid.usb1/report_length"
+    printf '\x05\x01\x09\x02\xa1\x01\x09\x01\xa1\x00\x05\x09\x19\x01\x29\x03\x15\x00\x25\x01\x95\x03\x75\x01\x81\x02\x95\x01\x75\x05\x81\x03\x05\x01\x09\x30\x09\x31\x09\x38\x15\x81\x25\x7f\x75\x08\x95\x03\x81\x06\xc0\xc0' \
+        > "${GADGET}/functions/hid.usb1/report_desc"
+
+    ln -s "${GADGET}/functions/hid.usb0" "${GADGET}/configs/c.1/hid.usb0"
+    ln -s "${GADGET}/functions/hid.usb1" "${GADGET}/configs/c.1/hid.usb1"
+    echo "$udc" > "${GADGET}/UDC"
+    echo "hid" > "$STATE_FILE"
+    chmod 0644 "$STATE_FILE"
+
+    for _ in $(seq 1 20); do
+        [[ -e /dev/hidg0 && -e /dev/hidg1 ]] && break
+        sleep 0.1
+    done
+    for dev in /dev/hidg0 /dev/hidg1; do
+        if [[ -e "$dev" ]]; then
+            chmod 0660 "$dev" 2>/dev/null || true
+            setfacl -m "u:${TARGET_USER}:rw" "$dev" 2>/dev/null || chown "root:${TARGET_USER}" "$dev" 2>/dev/null || true
+        fi
+    done
+    echo "[OK] USB-C HID 键鼠已启用: $(ls -1 /dev/hidg* 2>/dev/null | tr '\n' ' ')"
+}
+
+mode_uac2() {
+    require_root
+    acquire_lock
+    teardown_competing_and_self
+    modprobe u_audio
+    modprobe usb_f_uac2
+    local udc
+    udc="$(prep_udc)"
+    init_gadget_base "TB710FU USB-C Audio Interface" "0x010a"
+
+    mkdir -p "${GADGET}/functions/uac2.usb0"
+    echo 3 > "${GADGET}/functions/uac2.usb0/c_chmask"
+    echo 48000 > "${GADGET}/functions/uac2.usb0/c_srate"
+    echo 2 > "${GADGET}/functions/uac2.usb0/c_ssize"
+    echo 3 > "${GADGET}/functions/uac2.usb0/p_chmask"
+    echo 48000 > "${GADGET}/functions/uac2.usb0/p_srate"
+    echo 2 > "${GADGET}/functions/uac2.usb0/p_ssize"
+    ln -s "${GADGET}/functions/uac2.usb0" "${GADGET}/configs/c.1/uac2.usb0"
+    echo "$udc" > "${GADGET}/UDC"
+    echo "uac2" > "$STATE_FILE"
+    chmod 0644 "$STATE_FILE"
+    echo "[OK] USB-C UAC2 声卡已启用 (48kHz 立体声双工)"
+}
+
+mode_midi() {
+    require_root
+    acquire_lock
+    teardown_competing_and_self
+    modprobe usb_f_midi
+    local udc
+    udc="$(prep_udc)"
+    init_gadget_base "TB710FU USB-C MIDI Controller" "0x010b"
+    mkdir -p "${GADGET}/functions/midi.usb0"
+    echo "TB710FU MIDI" > "${GADGET}/functions/midi.usb0/id" 2>/dev/null || true
+    ln -s "${GADGET}/functions/midi.usb0" "${GADGET}/configs/c.1/midi.usb0"
+    echo "$udc" > "${GADGET}/UDC"
+    echo "midi" > "$STATE_FILE"
+    chmod 0644 "$STATE_FILE"
+    echo "[OK] USB-C MIDI 控制器已启用"
+}
+
+mode_uvc() {
+    require_root
+    acquire_lock
+    teardown_competing_and_self
+    modprobe usb_f_uvc
+    local udc
+    udc="$(prep_udc)"
+    init_gadget_base "TB710FU USB-C Webcam" "0x010c"
+    mkdir -p "${GADGET}/functions/uvc.usb0"
+    mkdir -p "${GADGET}/functions/uvc.usb0/control/header/h"
+    ln -s "${GADGET}/functions/uvc.usb0/control/header/h" "${GADGET}/functions/uvc.usb0/control/class/fs/h"
+    ln -s "${GADGET}/functions/uvc.usb0/control/header/h" "${GADGET}/functions/uvc.usb0/control/class/ss/h"
+
+    mkdir -p "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m/720p"
+    echo 1280 > "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m/720p/wWidth"
+    echo 720 > "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m/720p/wHeight"
+    echo 1843200 > "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m/720p/dwMaxVideoFrameBufferSize"
+    echo 333333 > "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m/720p/dwFrameInterval"
+    mkdir -p "${GADGET}/functions/uvc.usb0/streaming/header/h"
+    ln -s "${GADGET}/functions/uvc.usb0/streaming/mjpeg/m" "${GADGET}/functions/uvc.usb0/streaming/header/h/m"
+    ln -s "${GADGET}/functions/uvc.usb0/streaming/header/h" "${GADGET}/functions/uvc.usb0/streaming/class/fs/h"
+    ln -s "${GADGET}/functions/uvc.usb0/streaming/header/h" "${GADGET}/functions/uvc.usb0/streaming/class/hs/h"
+    ln -s "${GADGET}/functions/uvc.usb0/streaming/header/h" "${GADGET}/functions/uvc.usb0/streaming/class/ss/h"
+    ln -s "${GADGET}/functions/uvc.usb0" "${GADGET}/configs/c.1/uvc.usb0"
+    echo "$udc" > "${GADGET}/UDC"
+    echo "uvc" > "$STATE_FILE"
+    chmod 0644 "$STATE_FILE"
+    echo "[OK] USB-C UVC 720p MJPEG 摄像头设备已创建"
+}
+
+print_status_json() {
+    python3 - <<'PYEOF'
+import json
+from pathlib import Path
+
+def rtxt(p):
+    try:
+        return Path(p).read_text().strip()
+    except OSError:
+        return ""
+
+udc = rtxt("/sys/kernel/config/usb_gadget/g_pro/UDC")
+active = bool(udc)
+mode = rtxt("/run/tb-usb-gadget-pro.mode") if active else "off"
+speed = rtxt(f"/sys/class/udc/{udc}/current_speed") if active else ""
+state = rtxt(f"/sys/class/udc/{udc}/state") if active else ""
+print(json.dumps({
+    "active": active,
+    "mode": mode or "off",
+    "udc": udc,
+    "usb_speed": speed,
+    "usb_state": state,
+    "hid_kbd": "/dev/hidg0" if Path("/dev/hidg0").exists() else "",
+    "hid_mouse": "/dev/hidg1" if Path("/dev/hidg1").exists() else "",
+}, ensure_ascii=False))
+PYEOF
+}
+
+case "${1:-status}" in
+    hid)  mode_hid ;;
+    uac2) mode_uac2 ;;
+    uvc)  mode_uvc ;;
+    midi) mode_midi ;;
+    off)
+        require_root
+        acquire_lock
+        cleanup_self
+        echo "[OK] 已关闭 USB-C Pro Gadget"
+        ;;
+    status)
+        if [[ "${2:-}" == "--json" ]]; then
+            print_status_json
+        else
+            udc="$(cat "${GADGET}/UDC" 2>/dev/null || true)"
+            mode="off"
+            [[ -n "$udc" ]] && mode="$(cat "$STATE_FILE" 2>/dev/null || echo unknown)"
+            echo "mode=${mode} udc=${udc:-unbound}"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 [hid|uac2|uvc|midi|off|status [--json]]" >&2
+        exit 2
+        ;;
+esac

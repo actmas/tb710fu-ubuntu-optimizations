@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""TB710FU Bluetooth Hi-Fi Quad-Speaker Receiver Mode (A2DP Sink: LDAC HQ / AAC / SBC).
+
+Turns the Lenovo TB710FU's 4-speaker tuned audio array (tb710fu.effects + auto stereo rotation)
+into a discoverable Bluetooth speaker for phones/laptops with zero root privileges required.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+STATE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "tb-bt-speaker.json"
+SPEAKER_ALIAS = "TB710FU 四扬声器音箱"
+ADAPTER = "/org/bluez/hci0"
+
+
+def run(cmd, timeout=5):
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+
+
+def dbus_get_adapter() -> dict:
+    p = run([
+        "gdbus", "call", "--system",
+        "--dest", "org.bluez",
+        "--object-path", ADAPTER,
+        "--method", "org.freedesktop.DBus.Properties.GetAll",
+        "org.bluez.Adapter1",
+    ])
+    out = p.stdout or ""
+    alias_m = re.search(r"'Alias':\s*<'([^']*)'", out)
+    return {
+        "powered": "'Powered': <true>" in out,
+        "discoverable": "'Discoverable': <true>" in out,
+        "pairable": "'Pairable': <true>" in out,
+        "alias": alias_m.group(1) if alias_m else "",
+    }
+
+
+def dbus_set_adapter(prop: str, variant: str) -> bool:
+    p = run([
+        "gdbus", "call", "--system",
+        "--dest", "org.bluez",
+        "--object-path", ADAPTER,
+        "--method", "org.freedesktop.DBus.Properties.Set",
+        "org.bluez.Adapter1", prop, variant,
+    ])
+    return p.returncode == 0
+
+
+def list_bluez_inputs() -> list[str]:
+    p = run(["pactl", "list", "short", "sources"])
+    res = []
+    for line in (p.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and "bluez_input." in parts[1]:
+            res.append(parts[1])
+    return res
+
+
+def get_status() -> dict:
+    ad = dbus_get_adapter()
+    saved = {}
+    if STATE_FILE.is_file():
+        try:
+            saved = json.loads(STATE_FILE.read_text())
+        except (OSError, ValueError):
+            saved = {}
+    sources = list_bluez_inputs()
+    active = bool(saved.get("enabled")) and ad["powered"] and (ad["discoverable"] or bool(sources))
+    return {
+        "active": active,
+        "powered": ad["powered"],
+        "discoverable": ad["discoverable"],
+        "pairable": ad["pairable"],
+        "alias": ad["alias"],
+        "orig_alias": saved.get("orig_alias", ""),
+        "connected_sources": sources,
+    }
+
+
+def turn_on():
+    ad = dbus_get_adapter()
+    orig_alias = ad["alias"]
+    if STATE_FILE.is_file():
+        try:
+            prev = json.loads(STATE_FILE.read_text())
+            if prev.get("orig_alias"):
+                orig_alias = prev["orig_alias"]
+        except (OSError, ValueError):
+            pass
+    if orig_alias == SPEAKER_ALIAS:
+        orig_alias = ""
+
+    dbus_set_adapter("Powered", "<true>")
+    dbus_set_adapter("Alias", f"<'{SPEAKER_ALIAS}'>")
+    dbus_set_adapter("DiscoverableTimeout", "<uint32 300>")
+    dbus_set_adapter("PairableTimeout", "<uint32 300>")
+    dbus_set_adapter("Pairable", "<true>")
+    dbus_set_adapter("Discoverable", "<true>")
+
+    STATE_FILE.write_text(json.dumps({"enabled": True, "orig_alias": orig_alias}, ensure_ascii=False))
+    run([
+        "notify-send", "-i", "audio-speakers-symbolic",
+        "蓝牙四扬声器音箱已就绪",
+        f"手机搜索连接「{SPEAKER_ALIAS}」，即可用平板四扬声器播放（LDAC/AAC · 5 分钟内可发现）",
+    ])
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def turn_off():
+    orig_alias = ""
+    if STATE_FILE.is_file():
+        try:
+            orig_alias = json.loads(STATE_FILE.read_text()).get("orig_alias", "")
+        except (OSError, ValueError):
+            pass
+    dbus_set_adapter("Discoverable", "<false>")
+    dbus_set_adapter("Pairable", "<false>")
+    if orig_alias:
+        dbus_set_adapter("Alias", f"<'{orig_alias}'>")
+    else:
+        dbus_set_adapter("Alias", "<''>")
+    STATE_FILE.unlink(missing_ok=True)
+    run([
+        "notify-send", "-i", "audio-speakers-symbolic",
+        "已退出蓝牙音箱接收模式",
+        "已关闭蓝牙广播可发现状态并恢复默认设备名",
+    ])
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd in ("on", "enable", "start"):
+        turn_on()
+    elif cmd in ("off", "disable", "stop"):
+        turn_off()
+    elif cmd == "toggle":
+        if get_status()["active"]:
+            turn_off()
+        else:
+            turn_on()
+    else:
+        print(json.dumps(get_status(), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

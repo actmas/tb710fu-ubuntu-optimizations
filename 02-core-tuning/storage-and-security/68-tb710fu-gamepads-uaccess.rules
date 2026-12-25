@@ -1,0 +1,21 @@
+# TB710FU Wave 11: Full Gamepad & HID++ uaccess rules for Moonlight 6.2.0 / Chrome WebGamepad / Emulators
+# Unlocks DualSense/DS4 rumble, adaptive triggers, gyro, Switch Pro/Joy-Con gyro, Xbox, 8BitDo & Logitech HID++
+
+# Sony DualShock 4 / DualSense / DualSense Edge (USB + Bluetooth)
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="05c4|09cc|0ba0|0ce6|0df2", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:05C4*|*054C:09CC*|*054C:0CE6*|*054C:0DF2*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="05c4|09cc|0ba0|0ce6|0df2", MODE="0660", TAG+="uaccess"
+
+# Nintendo Switch Pro Controller / Joy-Con L & R / Charging Grip / Online Controllers (USB + Bluetooth)
+KERNEL=="hidraw*", ATTRS{idVendor}=="057e", ATTRS{idProduct}=="2006|2007|2009|200e|2017|2019", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*057E:2006*|*057E:2007*|*057E:2009*|*057E:200E*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="057e", ATTRS{idProduct}=="2009|200e", MODE="0660", TAG+="uaccess"
+
+# Microsoft Xbox One / Series X|S / Elite / Adaptive (USB + Bluetooth)
+KERNEL=="hidraw*", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="02d1|02dd|02e0|02e3|02ea|02fd|0b00|0b05|0b12|0b13|0b20|0b22", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*045E:02E0*|*045E:02FD*|*045E:0B05*|*045E:0B13*|*045E:0B20*|*045E:0B22*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e|02d1|02dd|02e3|02ea|0b00|0b12", MODE="0660", TAG+="uaccess"
+
+# 8BitDo / Valve / Logitech Gamepads & HID++ Receivers
+KERNEL=="hidraw*", ATTRS{idVendor}=="2dc8|28de|046d", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*2DC8:*|*28DE:*|*046D:*", MODE="0660", TAG+="uaccess"

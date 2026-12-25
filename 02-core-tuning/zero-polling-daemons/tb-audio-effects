@@ -1,0 +1,637 @@
+#!/usr/bin/python3
+"""Speaker EQ, restrained stereo expansion, and an always-on peak limiter (Stage 6 event-driven)."""
+import json
+import math
+import os
+import re
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+CONFIG = Path.home() / '.config/tb-audio-effects.json'
+VOLUME_STATE = Path.home() / '.local/state/tb-audio-effects/volume.json'
+RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')) / 'tb-audio-effects'
+PID_FILE = RUNTIME / 'daemon.pid'
+PHYSICAL = 'alsa_output.platform-sound.pro-output-0'
+SINK = 'tb710fu.effects'
+PLAYBACK = 'tb710fu.effects.playback'
+DEFAULT = dict(equalizer=True, spatial=True, bands=[-1, 0, 0, 1, 0], width=24)
+FREQUENCIES = [120, 400, 1000, 3000, 8000]
+
+# Event-driven idle tuning (replaces legacy 0.75s pw-dump/wpctl/pactl polling loop):
+# - Instant response to PipeWire sink/server changes via `pactl subscribe`
+# - Instant response to Settings GUI changes via SIGUSR1 + 5s stat() fallback (0 forks)
+# - 60s safety heartbeat verifies PipeWire node topology (down from 80/min -> 1/min)
+CONFIG_STAT_INTERVAL_SEC = 5.0
+HEALTH_HEARTBEAT_SEC = 60.0
+EVENT_COALESCE_SEC = 0.08
+
+
+def spa(value):
+    """Emit native SPA configuration, including object arrays without commas."""
+    if isinstance(value, dict):
+        return '{ '+' '.join((key if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', key)
+                              else json.dumps(key))+' = '+spa(item)
+                             for key, item in value.items())+' }'
+    if isinstance(value, list):
+        return '[ '+' '.join(spa(item) for item in value)+' ]'
+    return json.dumps(value, ensure_ascii=False)
+
+
+def run(*args, check=True):
+    env = dict(os.environ, LC_ALL='C.UTF-8')
+    return subprocess.run(args, check=check, capture_output=True, text=True, timeout=8, env=env)
+
+
+def config_signature(path=CONFIG):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def notify_daemon(pid_file=PID_FILE):
+    try:
+        pid = int(pid_file.read_text().strip())
+        if pid > 1 and pid != os.getpid():
+            os.kill(pid, signal.SIGUSR1)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def classify_pactl_event(line):
+    """Classify a `pactl subscribe` line without reacting to client/stream churn."""
+    if ' on sink ' in line:
+        if "'new'" in line or "'remove'" in line:
+            return 'structural'
+        if "'change'" in line:
+            return 'sink_change'
+    elif ' on server ' in line and "'change'" in line:
+        return 'structural'
+    return 'ignore'
+
+
+def load():
+    try:
+        data = json.loads(CONFIG.read_text())
+        bands = [float(v) for v in data['bands']]
+        width = float(data['width'])
+        if len(bands) != 5 or not all(math.isfinite(v) and -6 <= v <= 3 for v in bands):
+            raise ValueError('Invalid equalizer range')
+        if not math.isfinite(width) or not 0 <= width <= 45:
+            raise ValueError('Invalid stereo width')
+        return dict(equalizer=data.get('equalizer') is True,
+                    spatial=data.get('spatial') is True, bands=bands, width=width)
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(DEFAULT, bands=list(DEFAULT['bands']))
+
+
+def save(data):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data) + '\n')
+    tmp.replace(CONFIG)
+    notify_daemon()
+
+
+def controls(data):
+    bands = data['bands'] if data['equalizer'] else [0] * 5
+    # Compensate every positive band, plus stereo expansion. Never add makeup gain.
+    margin = 3 + sum(max(0, v) for v in bands) + (3 if data['spatial'] else 0)
+    gain = 10 ** (-margin / 20)
+    result = {'Lpre:Mult': gain, 'Rpre:Mult': gain,
+              'space:Width': data['width'] if data['spatial'] else 0}
+    for side in ('L', 'R'):
+        for i, value in enumerate(bands):
+            result[f'{side}{i}:Gain'] = value
+    return result
+
+
+def graph(data, sink=SINK, target=PHYSICAL):
+    values = controls(data)
+    nodes_list, links = [], []
+    for side in ('L', 'R'):
+        nodes_list.append(dict(type='builtin', name=side+'pre', label='linear',
+                               control={'Mult': values[side+'pre:Mult'], 'Add': 0}))
+        previous = side+'pre:Out'
+        for i, freq in enumerate(FREQUENCIES):
+            name = side+str(i)
+            nodes_list.append(dict(type='builtin', name=name, label='bq_peaking',
+                                   control={'Freq': freq, 'Q': .75, 'Gain': values[name+':Gain']}))
+            links.append(dict(output=previous, input=name+':In'))
+            previous = name+':Out'
+        links.append(dict(output=previous, input='space:Input '+side))
+    nodes_list.append(dict(type='ladspa', name='space', plugin='matrix_spatialiser_1422',
+                           label='matrixSpatialiser', control={'Width': values['space:Width']}))
+    nodes_list.append(dict(type='ladspa', name='limit', plugin='fast_lookahead_limiter_1913',
+                           label='fastLookaheadLimiter', control={
+                               'Input gain (dB)': 0, 'Limit (dB)': -3, 'Release time (s)': .15}))
+    for i, side in enumerate(('L', 'R'), 1):
+        links.append(dict(output='space:Output '+side, input=f'limit:Input {i}'))
+    module = {'name': 'libpipewire-module-filter-chain', 'args': {
+        'node.description': '扬声器音效', 'media.name': '扬声器音效',
+        'audio.channels': 2, 'audio.position': ['FL', 'FR'], 'audio.rate': 48000,
+        'filter.graph': {'nodes': nodes_list, 'links': links,
+                         'inputs': ['Lpre:In', 'Rpre:In'],
+                         'outputs': ['limit:Output 1', 'limit:Output 2']},
+        'capture.props': {'node.name': sink, 'node.description': '扬声器音效',
+                          'media.class': 'Audio/Sink', 'priority.session': 1900,
+                          'node.virtual': True, 'audio.position': ['FL', 'FR']},
+        'playback.props': {'node.name': sink+'.playback', 'node.passive': True,
+                           'target.object': target, 'stream.dont-remix': True,
+                           'node.dont-fallback': True, 'audio.position': ['FL', 'FR']}}}
+    # A separate client avoids restarting the system audio server or camera services.
+    config = {'context.properties': {'log.level': 2},
+              'context.spa-libs': {'audio.convert.*': 'audioconvert/libspa-audioconvert',
+                                   'support.*': 'support/libspa-support'},
+              'context.modules': [
+                  {'name': 'libpipewire-module-rt', 'flags': ['ifexists', 'nofail']},
+                  {'name': 'libpipewire-module-protocol-native'},
+                  {'name': 'libpipewire-module-client-node'},
+                  {'name': 'libpipewire-module-adapter'}, module]}
+    # PipeWire config sections are top-level key/value entries, without a JSON
+    # object's enclosing braces. Section values themselves may use JSON syntax.
+    return '\n'.join(key+' = '+spa(value)
+                     for key, value in config.items())+'\n'
+
+
+def nodes():
+    try:
+        res = run('pw-dump', check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    try:
+        items = json.loads(res.stdout)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(items, list):
+        return {}
+    return {o.get('info', {}).get('props', {}).get('node.name'): o
+            for o in items
+            if isinstance(o, dict) and o.get('type') == 'PipeWire:Interface:Node'}
+
+
+def volume(ident):
+    res = run('wpctl', 'get-volume', str(ident), check=False)
+    words = res.stdout.split() if res.returncode == 0 else []
+    if len(words) < 2:
+        raise RuntimeError(f'wpctl get-volume failed for node {ident}')
+    return min(1, max(0, float(words[1]))), '[MUTED]' in words
+
+
+def set_volume(ident, value, muted=None):
+    run('wpctl', 'set-volume', '-l', '1.0', str(ident), str(value))
+    if muted is not None:
+        run('wpctl', 'set-mute', str(ident), '1' if muted else '0')
+
+
+def default_name():
+    try:
+        sinks = json.loads(run('pactl', '-f', 'json', 'info').stdout)
+        return sinks['default_sink_name']
+    except (ValueError, KeyError, subprocess.SubprocessError):
+        return ''
+
+
+def apply(ident, values):
+    params = [item for pair in values.items() for item in pair]
+    run('pw-cli', 'set-param', str(ident), 'Props', spa({'params': params}))
+
+
+def transition(ident, old, new):
+    # First establish the lower preamp, then move bands, then restore any headroom.
+    low = min(old['Lpre:Mult'], new['Lpre:Mult'])
+    for step in range(1, 6):
+        gain = old['Lpre:Mult'] + (low-old['Lpre:Mult'])*step/5
+        apply(ident, {'Lpre:Mult': gain, 'Rpre:Mult': gain})
+        time.sleep(.025)
+    for step in range(1, 9):
+        values = {key: old[key]+(new[key]-old[key])*step/8
+                  for key in new if key not in ('Lpre:Mult', 'Rpre:Mult')}
+        apply(ident, values)
+        time.sleep(.035)
+    for step in range(1, 6):
+        gain = low+(new['Lpre:Mult']-low)*step/5
+        apply(ident, {'Lpre:Mult': gain, 'Rpre:Mult': gain})
+        time.sleep(.025)
+
+
+def _spawn_subscriber():
+    env = dict(os.environ, LC_ALL='C.UTF-8')
+    sub = subprocess.Popen(
+        ['pactl', 'subscribe'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    os.set_blocking(sub.stdout.fileno(), False)
+    return sub
+
+
+def _terminate_proc(proc):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+
+def daemon():
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    data = load()
+    if not CONFIG.exists():
+        save(data)
+    conf = RUNTIME / 'filter.conf'
+    conf.write_text(graph(data))
+    state = RUNTIME / 'status.json'
+    process = None
+    sub = None
+    original, fx_id, hardware_id = (.3, False), None, None
+    should_stop = False
+    config_dirty = False
+    child_dirty = False
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    prev_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
+    def stop(*_):
+        nonlocal should_stop
+        should_stop = True
+
+    def on_usr1(*_):
+        nonlocal config_dirty
+        config_dirty = True
+
+    def on_chld(*_):
+        nonlocal child_dirty
+        child_dirty = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGUSR1, on_usr1)
+    signal.signal(signal.SIGCHLD, on_chld)
+
+    try:
+        PID_FILE.write_text(f'{os.getpid()}\n')
+        for _ in range(45):
+            if should_stop:
+                return
+            found = nodes()
+            if PHYSICAL in found:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError('Speaker device unavailable')
+        hardware_id = found[PHYSICAL]['id']
+        original = volume(hardware_id)
+        # The real sink remains at unity while the virtual sink owns user volume.
+        # Restore the user's saved virtual volume after a reboot/server failure.
+        if original[0] >= .999 and VOLUME_STATE.exists():
+            try:
+                previous = json.loads(VOLUME_STATE.read_text())
+                value = float(previous['volume'])
+                if math.isfinite(value) and 0 <= value <= 1:
+                    original = (value, previous.get('muted') is True)
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        process = subprocess.Popen(['pipewire', '-c', str(conf)])
+        for _ in range(80):
+            if should_stop:
+                return
+            if process.poll() is not None:
+                raise RuntimeError('Audio filter exited during startup')
+            found = nodes()
+            if SINK in found:
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError('Audio filter did not appear')
+        fx_id = found[SINK]['id']
+        # Mute the speaker while existing applications are moved to the new sink.
+        set_volume(hardware_id, original[0], True)
+        set_volume(fx_id, original[0], original[1])
+        if default_name() in (PHYSICAL, SINK):
+            run('wpctl', 'set-default', str(fx_id))
+        try:
+            sink_inputs_raw = run('pactl', '-f', 'json', 'list', 'sink-inputs', check=False).stdout
+            sinks_raw = run('pactl', '-f', 'json', 'list', 'sinks', check=False).stdout
+            sink_inputs = json.loads(sink_inputs_raw) if sink_inputs_raw.strip() else []
+            sink_list = json.loads(sinks_raw) if sinks_raw.strip() else []
+            speaker_indexes = [s['index'] for s in sink_list if s.get('name') == PHYSICAL]
+            for stream in sink_inputs:
+                if stream.get('properties', {}).get('node.name') != PLAYBACK:
+                    # Only move existing streams from the internal speaker, not headphones.
+                    if stream.get('sink') in speaker_indexes:
+                        run('pactl', 'move-sink-input', str(stream['index']), SINK, check=False)
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+        set_volume(hardware_id, 1, False)
+        values = controls(data)
+        state.write_text(json.dumps(dict(ready=True, settings=data, limiter_db=-3)))
+        saved_volume = None
+        VOLUME_STATE.parent.mkdir(parents=True, exist_ok=True)
+        last_cfg_sig = config_signature()
+
+        def sync_volume_and_default():
+            nonlocal original, saved_volume
+            original = volume(fx_id)
+            if original != saved_volume:
+                tmp = VOLUME_STATE.with_suffix('.tmp')
+                tmp.write_text(json.dumps(dict(volume=original[0], muted=original[1])))
+                tmp.replace(VOLUME_STATE)
+                saved_volume = original
+            if default_name() == PHYSICAL:
+                run('wpctl', 'set-default', str(fx_id))
+
+        def sync_topology():
+            nonlocal hardware_id, fx_id
+            found_now = nodes()
+            if PHYSICAL not in found_now or SINK not in found_now:
+                if should_stop:
+                    return
+                time.sleep(0.3)
+                if should_stop:
+                    return
+                found_now = nodes()
+            if should_stop:
+                return
+            if PHYSICAL not in found_now or SINK not in found_now:
+                raise RuntimeError('Audio nodes changed; rebuild required')
+            hardware_id, fx_id = found_now[PHYSICAL]['id'], found_now[SINK]['id']
+            sync_volume_and_default()
+
+        def sync_config():
+            nonlocal data, values, last_cfg_sig
+            last_cfg_sig = config_signature()
+            fresh = load()
+            if fresh != data:
+                new = controls(fresh)
+                transition(fx_id, values, new)
+                data, values = fresh, new
+                state.write_text(json.dumps(dict(ready=True, settings=data, limiter_db=-3)))
+
+        sync_volume_and_default()
+        sub = _spawn_subscriber()
+        sub_buf = ''
+        last_heartbeat = time.monotonic()
+        last_cfg_check = last_heartbeat
+        next_sub_respawn = 0.0
+        print('Speaker EQ/spatial chain ready; fixed -3 dB limiter enabled (event-driven)', flush=True)
+
+        while not should_stop:
+            if process.poll() is not None:
+                raise RuntimeError('Audio filter stopped')
+            now = time.monotonic()
+            if sub is None and now >= next_sub_respawn:
+                try:
+                    sub = _spawn_subscriber()
+                    sub_buf = ''
+                except OSError:
+                    next_sub_respawn = now + 5.0
+
+            next_cfg_due = last_cfg_check + CONFIG_STAT_INTERVAL_SEC
+            next_hb_due = last_heartbeat + HEALTH_HEARTBEAT_SEC
+            next_due = min(next_cfg_due, next_hb_due)
+            if sub is None:
+                next_due = min(next_due, next_sub_respawn)
+            wait_sec = max(0.05, next_due - now)
+
+            read_fds = [wake_r]
+            sub_fd = sub.stdout.fileno() if (sub is not None and sub.stdout is not None) else None
+            if sub_fd is not None:
+                read_fds.append(sub_fd)
+
+            try:
+                ready, _, _ = select.select(read_fds, [], [], wait_sec)
+            except InterruptedError:
+                ready = []
+
+            if wake_r in ready:
+                try:
+                    os.read(wake_r, 128)
+                except BlockingIOError:
+                    pass
+
+            if should_stop:
+                break
+
+            if child_dirty:
+                child_dirty = False
+                if process.poll() is not None:
+                    raise RuntimeError('Audio filter stopped')
+
+            need_structural = False
+            need_sink_sync = False
+
+            if sub_fd is not None and sub_fd in ready:
+                # Drain current batch and coalesce rapid volume/sink bursts.
+                coalesce_until = time.monotonic() + EVENT_COALESCE_SEC
+                while True:
+                    try:
+                        chunk = os.read(sub_fd, 4096)
+                    except BlockingIOError:
+                        chunk = None
+                    except OSError:
+                        chunk = b''
+                    if chunk == b'':
+                        _terminate_proc(sub)
+                        sub = None
+                        sub_buf = ''
+                        next_sub_respawn = time.monotonic() + 1.0
+                        need_structural = True
+                        break
+                    if chunk:
+                        sub_buf += chunk.decode('utf-8', 'ignore')
+                        while '\n' in sub_buf:
+                            line, sub_buf = sub_buf.split('\n', 1)
+                            kind = classify_pactl_event(line)
+                            if kind == 'structural':
+                                need_structural = True
+                            elif kind == 'sink_change':
+                                need_sink_sync = True
+                    rem = coalesce_until - time.monotonic()
+                    if rem <= 0 or should_stop or (not need_structural and not need_sink_sync):
+                        break
+                    try:
+                        r2, _, _ = select.select([sub_fd], [], [], rem)
+                    except InterruptedError:
+                        break
+                    if sub_fd not in r2:
+                        break
+
+            now = time.monotonic()
+            if now - last_heartbeat >= HEALTH_HEARTBEAT_SEC:
+                need_structural = True
+
+            if need_structural:
+                sync_topology()
+                last_heartbeat = time.monotonic()
+            elif need_sink_sync:
+                try:
+                    sync_volume_and_default()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    sync_topology()
+                    last_heartbeat = time.monotonic()
+
+            if config_dirty or (now - last_cfg_check >= CONFIG_STAT_INTERVAL_SEC):
+                config_dirty = False
+                last_cfg_check = time.monotonic()
+                if config_signature() != last_cfg_sig:
+                    sync_config()
+    finally:
+        _terminate_proc(sub)
+        PID_FILE.unlink(missing_ok=True)
+        state.unlink(missing_ok=True)
+        signal.set_wakeup_fd(prev_wakeup_fd)
+        os.close(wake_r)
+        os.close(wake_w)
+        # A stopped/failed filter must fall back at the user's last volume, not unity.
+        try:
+            found = nodes()
+            if SINK in found:
+                original = volume(found[SINK]['id'])
+            if PHYSICAL in found:
+                hardware_id = found[PHYSICAL]['id']
+                set_volume(hardware_id, original[0], original[1])
+                if default_name() == SINK:
+                    run('wpctl', 'set-default', str(hardware_id))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        _terminate_proc(process)
+
+
+def settings():
+    import gi
+    gi.require_version('Gtk', '4.0')
+    from gi.repository import Gtk, Gio, GLib
+    app = Gtk.Application(application_id='org.tb710fu.AudioEffects', flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+    data = load()
+    widgets = {}
+    pending = None
+
+    def changed(*_):
+        nonlocal pending
+        data['equalizer'] = widgets['eq'].get_active()
+        data['spatial'] = widgets['space'].get_active()
+        data['bands'] = [round(s.get_value(), 1) for s in widgets['bands']]
+        data['width'] = round(widgets['width'].get_value())
+        for scale in widgets['bands']:
+            scale.set_sensitive(data['equalizer'])
+        widgets['width'].set_sensitive(data['spatial'])
+        if pending:
+            GLib.source_remove(pending)
+
+        def write():
+            nonlocal pending
+            save(data)
+            pending = None
+            return False
+        pending = GLib.timeout_add(200, write)
+
+    def activate(application):
+        if application.get_active_window():
+            application.get_active_window().present()
+            return
+        window = Gtk.ApplicationWindow(application=application, title='音效设置')
+        window.set_default_size(620, 650)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        for prop in ('margin_top', 'margin_bottom', 'margin_start', 'margin_end'):
+            getattr(box, 'set_'+prop)(24)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_child(box)
+        window.set_child(scroll)
+        title = Gtk.Label(label='扬声器音效', xalign=0)
+        title.add_css_class('title-1')
+        box.append(title)
+        label = Gtk.Label(label='作用于内置扬声器。修改后自动保存，音量键照常使用。', xalign=0, wrap=True)
+        box.append(label)
+
+        def switch_row(text, key, active):
+            row = Gtk.Box(spacing=12)
+            row.append(Gtk.Label(label=text, hexpand=True, xalign=0))
+            switch = Gtk.Switch(active=active, valign=Gtk.Align.CENTER)
+            row.append(switch)
+            box.append(row)
+            widgets[key] = switch
+
+        switch_row('五段均衡器', 'eq', data['equalizer'])
+        grid = Gtk.Grid(column_spacing=16, row_spacing=8, column_homogeneous=True)
+        widgets['bands'] = []
+        for i, (freq, gain) in enumerate(zip(FREQUENCIES, data['bands'])):
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL, -6, 3, .5)
+            scale.set_inverted(True)
+            scale.set_value(gain)
+            scale.set_digits(1)
+            scale.set_size_request(58, 190)
+            scale.add_mark(0, Gtk.PositionType.RIGHT, None)
+            grid.attach(scale, i, 0, 1, 1)
+            grid.attach(Gtk.Label(label=f'{freq} Hz'), i, 1, 1, 1)
+            widgets['bands'].append(scale)
+        box.append(grid)
+        reset = Gtk.Button(label='均衡器恢复平直')
+        reset.connect('clicked', lambda *_: [scale.set_value(0) for scale in widgets['bands']])
+        box.append(reset)
+        box.append(Gtk.Separator())
+        switch_row('空间音效 · 立体声扩展', 'space', data['spatial'])
+        width = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 45, 1)
+        width.set_value(data['width'])
+        width.set_digits(0)
+        width.add_mark(0, Gtk.PositionType.BOTTOM, '原始')
+        width.add_mark(24, Gtk.PositionType.BOTTOM, '轻度')
+        width.add_mark(45, Gtk.PositionType.BOTTOM, '较宽')
+        widgets['width'] = width
+        box.append(width)
+        protection = Gtk.Label(label='防过载保护始终开启：自动预留增益余量，并限制输出峰值。', xalign=0, wrap=True)
+        protection.add_css_class('dim-label')
+        box.append(protection)
+        status = Gtk.Label(xalign=0, wrap=True)
+        box.append(status)
+
+        def update_status():
+            status.set_label('音效服务运行中' if (RUNTIME/'status.json').exists() else '音效服务未就绪，请稍候')
+            return True
+        update_status()
+        GLib.timeout_add_seconds(2, update_status)
+        for key in ('eq', 'space'):
+            widgets[key].connect('notify::active', changed)
+        for scale in widgets['bands']+[width]:
+            scale.connect('value-changed', changed)
+        changed()
+
+        def close(*_):
+            save(data)
+            return False
+        window.connect('close-request', close)
+        window.present()
+        if '--ui-test' in sys.argv:
+            GLib.timeout_add_seconds(4, lambda: (window.close(), False)[1])
+    app.connect('activate', activate)
+    app.run([sys.argv[0]])
+
+
+if __name__ == '__main__':
+    if '--daemon' in sys.argv:
+        daemon()
+    elif '--graph' in sys.argv:
+        print(graph(load()))
+    else:
+        settings()

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if command -v flatpak >/dev/null 2>&1 && flatpak info io.missioncenter.MissionCenter >/dev/null 2>&1; then
+    exec flatpak run io.missioncenter.MissionCenter
+elif command -v gnome-system-monitor >/dev/null 2>&1; then
+    exec gnome-system-monitor
+elif command -v ptyxis >/dev/null 2>&1 && command -v btop >/dev/null 2>&1; then
+    exec ptyxis -- btop
+else
+    exec xdg-terminal-exec btop
+fi

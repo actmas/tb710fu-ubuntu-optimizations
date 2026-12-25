@@ -159,6 +159,7 @@ export default class GjsOskExtension extends Extension {
             this.Keyboard.open(null, !instant ? null : true);
             this.openBit.set_boolean('keyboard-visible', true);
         }
+        this._ensureOpenInterval?.();
     }
 
     _closeKeyboard(instant) {
@@ -166,6 +167,7 @@ export default class GjsOskExtension extends Extension {
             this.Keyboard.close(!instant ? null : true);
             this.openBit.set_boolean('keyboard-visible', false);
         }
+        this._syncPointerInterval?.();
     }
 
     _toggleKeyboard(instant = false) {
@@ -277,6 +279,7 @@ export default class GjsOskExtension extends Extension {
         this._tapStateTimeout = null
         if (this._isAutoPopupSuppressed())
             return;
+        this._ensureOpenInterval?.();
         if (!this._lastTapText && this._lastTapWindow !== null && this._lastTapWindow === global.display.focus_window && this.Keyboard != null && !this.Keyboard.opened && imFocus != null && imFocus.is_focused() && this._caretRect != null) {
             if (tapY >= this._caretRect.y - 1.5 * this._caretRect.h && tapY <= this._caretRect.y + 2.5 * this._caretRect.h) {
                 this._tapStateTimeout = setTimeout(() => {
@@ -312,6 +315,106 @@ export default class GjsOskExtension extends Extension {
             clearTimeout(this._tapStateTimeout);
             this._tapStateTimeout = null;
         }
+        if (this._overviewShowId) {
+            Main.overview.disconnect(this._overviewShowId);
+            this._overviewShowId = 0;
+        }
+        if (this._overviewHideId) {
+            Main.overview.disconnect(this._overviewHideId);
+            this._overviewHideId = 0;
+        }
+    }
+
+    _shouldRunPointerInterval() {
+        if (!this.settings || this._isAutoPopupSuppressed())
+            return false;
+        let tapMode = this.settings.get_int("enable-tap-gesture");
+        if (tapMode == 0)
+            return false;
+        // Touch-only mode (tapMode==1) already receives touch via captured-event;
+        // only poll pointer while _lastDeviceTouch is true (or tapMode==2).
+        return tapMode == 2 || this._lastDeviceTouch;
+    }
+
+    _syncPointerInterval() {
+        if (this._shouldRunPointerInterval()) {
+            if (!this._pointerInterval) {
+                this._pointerDown = false;
+                this._pointerInterval = setInterval(() => {
+                    if (!this._shouldRunPointerInterval()) {
+                        clearInterval(this._pointerInterval);
+                        this._pointerInterval = 0;
+                        this._pointerDown = false;
+                        return;
+                    }
+                    let [x, y, mods] = global.get_pointer();
+                    let down = (mods & Clutter.ModifierType.BUTTON1_MASK) != 0;
+                    if (down && !this._pointerDown && this.Keyboard != null) {
+                        if (GLib.get_monotonic_time() - this._lastTouchEventUs > 250000) {
+                            this._lastDeviceTouch = false;
+                            if (!this._shouldRunPointerInterval()) {
+                                clearInterval(this._pointerInterval);
+                                this._pointerInterval = 0;
+                                this._pointerDown = false;
+                                return;
+                            }
+                        }
+                        let ac = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+                        if (ac != null)
+                            this._onTap(ac, y);
+                    }
+                    this._pointerDown = down;
+                }, 50);
+            }
+        } else if (this._pointerInterval) {
+            clearInterval(this._pointerInterval);
+            this._pointerInterval = 0;
+            this._pointerDown = false;
+        }
+    }
+
+    _ensureOpenInterval() {
+        if (this.openInterval !== null)
+            return;
+        this.openInterval = setInterval(() => {
+            if (this.Keyboard != null) {
+                if (this.Keyboard.opened) {
+                    if (global.stage.key_focus != null && this.Keyboard.contains(global.stage.key_focus) && this.Keyboard.prevKeyFocus != null) {
+                        global.stage.key_focus = this.Keyboard.prevKeyFocus
+                    }
+                    let kbParent = this.Keyboard.get_parent();
+                    if (kbParent && kbParent.get_last_child() !== this.Keyboard)
+                        kbParent.set_child_at_index(this.Keyboard, kbParent.get_n_children() - 1);
+                    if (this.Keyboard.box && this.Keyboard.get_last_child() !== this.Keyboard.box)
+                        this.Keyboard.set_child_at_index(this.Keyboard.box, this.Keyboard.get_n_children() - 1);
+                }
+                if (Main.modalCount > 0 || this.Keyboard.edgeStrip?.visible)
+                    this.Keyboard.updateEdgeStrip();
+                let imFocus = Main.inputMethod.currentFocus;
+                let imFocused = imFocus != null && imFocus.is_focused();
+                let nowUs = GLib.get_monotonic_time();
+                let tapWindowActive = !this._isAutoPopupSuppressed() && this._lastTapTime > 0 && (nowUs - this._lastTapTime) < 3000000;
+                if (tapWindowActive && imFocused && imFocus !== this._lastImFocus && !this._lastTapText && this._lastTapWindow !== null && this._lastTapWindow === global.display.focus_window && !Main.overview.visible)
+                    this._onPanelState(Clutter.InputPanelState.ON);
+                this._lastImFocus = imFocused ? imFocus : null;
+                if (this.Keyboard.opened && !this.Keyboard.openedFromButton && !this.Keyboard._dragging && !imFocused && !this._avoidance?.isAdjusting()) {
+                    this._noFocusTicks++;
+                    if (this._noFocusTicks >= 3)
+                        this._closeKeyboard();
+                } else {
+                    this._noFocusTicks = 0;
+                }
+                let keepPolling = this.Keyboard.opened || Main.modalCount > 0 ||
+                    (!this._isAutoPopupSuppressed() && this._lastTapTime > 0 && (nowUs - this._lastTapTime) < 3500000);
+                if (!keepPolling) {
+                    clearInterval(this.openInterval);
+                    this.openInterval = null;
+                }
+            } else {
+                clearInterval(this.openInterval);
+                this.openInterval = null;
+            }
+        }, 300);
     }
 
     open_interval() {
@@ -329,41 +432,18 @@ export default class GjsOskExtension extends Extension {
             this._caretRect = { y: rect.origin.y, h: Math.max(rect.size.height, 1) };
         });
         this._panelStateId = Main.inputMethod.connect('input-panel-state', (_im, state) => this._onPanelState(state));
+        this._overviewShowId = Main.overview.connect('showing', () => {
+            this.Keyboard?.updateEdgeStrip();
+            if (!this._isAutoPopupSuppressed())
+                this._ensureOpenInterval();
+        });
+        this._overviewHideId = Main.overview.connect('hidden', () => {
+            this.Keyboard?.updateEdgeStrip();
+        });
         this._pointerDown = false;
-        this._pointerInterval = setInterval(() => {
-            let [x, y, mods] = global.get_pointer();
-            let down = (mods & Clutter.ModifierType.BUTTON1_MASK) != 0;
-            if (down && !this._pointerDown && this.Keyboard != null) {
-                if (GLib.get_monotonic_time() - this._lastTouchEventUs > 250000)
-                    this._lastDeviceTouch = false;
-                let ac = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
-                if (ac != null)
-                    this._onTap(ac, y);
-            }
-            this._pointerDown = down;
-        }, 50);
-        this.openInterval = setInterval(() => {
-            if (this.Keyboard != null) {
-                if (global.stage.key_focus != null && this.Keyboard.contains(global.stage.key_focus) && this.Keyboard.prevKeyFocus != null) {
-                    global.stage.key_focus = this.Keyboard.prevKeyFocus
-                }
-                this.Keyboard.get_parent().set_child_at_index(this.Keyboard, this.Keyboard.get_parent().get_n_children() - 1);
-                this.Keyboard.set_child_at_index(this.Keyboard.box, this.Keyboard.get_n_children() - 1);
-                this.Keyboard.updateEdgeStrip();
-                let imFocus = Main.inputMethod.currentFocus;
-                let imFocused = imFocus != null && imFocus.is_focused();
-                if (!this._isAutoPopupSuppressed() && imFocused && imFocus !== this._lastImFocus && GLib.get_monotonic_time() - this._lastTapTime < 3000000 && !this._lastTapText && this._lastTapWindow !== null && this._lastTapWindow === global.display.focus_window && !Main.overview.visible)
-                    this._onPanelState(Clutter.InputPanelState.ON);
-                this._lastImFocus = imFocused ? imFocus : null;
-                if (this.Keyboard.opened && !this.Keyboard.openedFromButton && !this.Keyboard._dragging && !imFocused && !this._avoidance?.isAdjusting()) {
-                    this._noFocusTicks++;
-                    if (this._noFocusTicks >= 3)
-                        this._closeKeyboard();
-                } else {
-                    this._noFocusTicks = 0;
-                }
-            }
-        }, 300);
+        this._syncPointerInterval();
+        if (this.Keyboard?.opened || Main.modalCount > 0)
+            this._ensureOpenInterval();
         this._forwardingEvent = false;
         this.tapConnect = global.stage.connect("captured-event", (_actor, event) => {
             if (this._forwardingEvent) {
@@ -372,6 +452,7 @@ export default class GjsOskExtension extends Extension {
             let type = event.type();
             if (type == Clutter.EventType.KEY_PRESS && this._keyboardPolicy?.isPhysicalKeyEvent(event)) {
                 this._lastDeviceTouch = false;
+                this._syncPointerInterval();
                 if (this._isAutoPopupSuppressed() && this.Keyboard != null && this.Keyboard.opened)
                     this._closeKeyboard();
                 return Clutter.EVENT_PROPAGATE;
@@ -381,7 +462,10 @@ export default class GjsOskExtension extends Extension {
                 this._lastTouchEventUs = GLib.get_monotonic_time();
             let ac = null;
             if ([3, 6, 7, 8].includes(type) || isTouch) {
-                this._lastDeviceTouch = isTouch;
+                if (this._lastDeviceTouch !== isTouch) {
+                    this._lastDeviceTouch = isTouch;
+                    this._syncPointerInterval();
+                }
                 ac = global.stage.get_event_actor(event);
             }
             if (ac != null && (type == 6 || type == 9))
@@ -423,6 +507,7 @@ export default class GjsOskExtension extends Extension {
                 console.log(`[gjs-osk] external keyboard state active=${active} devices=${names}`);
                 this._toggle?._refresh();
                 this.Keyboard?.updateEdgeStrip();
+                this._syncPointerInterval?.();
                 if (attached && this._isAutoPopupSuppressed() && this.Keyboard?.opened)
                     this._closeKeyboard();
             },
@@ -754,6 +839,7 @@ export default class GjsOskExtension extends Extension {
                 this.settings.scheme = ""
             if (this._isAutoPopupSuppressed() && this.Keyboard?.opened)
                 this._closeKeyboard(true);
+            this._syncPointerInterval?.();
             refresh()
             this._toggle._refresh();
             if (this.settings.get_boolean("indicator-enabled")) {
@@ -1135,7 +1221,8 @@ class Keyboard extends Dialog {
         if (this.edgeStrip == null)
             return;
         if (this.edgeSide == null || this.settings.get_boolean("disable-edge-swipe") || this.extensionObject?._isAutoPopupSuppressed?.() || (this._swipeSequence == null && (Main.modalCount == 0 || this.opened))) {
-            this.edgeStrip.hide();
+            if (this.edgeStrip.visible)
+                this.edgeStrip.hide();
             return;
         }
         let monitor = Main.layoutManager.monitors[currentMonitorId] ?? Main.layoutManager.primaryMonitor;

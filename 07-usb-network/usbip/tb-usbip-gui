@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 16: USB/IP Network USB Passthrough Control Panel (GTK4 + Libadwaita)."""
+import json
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+HELPER = "/usr/local/sbin/tb-usbip"
+
+
+def run_usbip(args: list[str], use_sudo: bool = True, timeout: int = 12) -> tuple[bool, str, str]:
+    cmd = (["sudo", "-n", HELPER] if use_sudo else [HELPER]) + args
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+class UsbipWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="USB/IP 网络 USB 透传中心")
+        self.set_default_size(640, 760)
+        self._syncing = False
+        self._busy = False
+        self._local_rows: list[Gtk.Widget] = []
+        self._import_rows: list[Gtk.Widget] = []
+        self._remote_rows: list[Gtk.Widget] = []
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref_btn.set_tooltip_text("刷新 USB/IP 状态")
+        ref_btn.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref_btn)
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: Share Local USB Devices (Server) ---
+        g_srv = Adw.PreferencesGroup(
+            title="共享本机 USB 外设给局域网 / Tailscale",
+            description="按需启停（关闭零后台占用），TCP 3240 仅允许私网与 Tailscale 访问",
+        )
+        self._srv_switch = Adw.SwitchRow(title="开启 USB/IP 服务端 (usbipd)", subtitle="读取状态中…")
+        self._srv_switch.connect("notify::active", self._on_srv_toggled)
+        g_srv.add(self._srv_switch)
+        page.add(g_srv)
+
+        self._g_local = Adw.PreferencesGroup(
+            title="本机已插入的外部 USB 设备",
+            description="绑定共享后，远端电脑执行 usbip attach -r <平板IP> -b <busid> 即可原生接入",
+        )
+        page.add(self._g_local)
+
+        # --- Group 2: Attach Remote USB Devices (Client) ---
+        g_cli = Adw.PreferencesGroup(
+            title="挂载远端 PC / NAS 的 USB 设备到本机 (vhci-hcd)",
+            description="输入远端局域网或 Tailscale IP 查询并一键挂载加密狗、串口调试器、读卡器等",
+        )
+        self._host_entry = Adw.EntryRow(title="远端主机 IP（如 192.168.1.x 或 100.x.x.x）")
+        query_btn = Gtk.Button(label="扫描设备")
+        query_btn.add_css_class("suggested-action")
+        query_btn.set_valign(Gtk.Align.CENTER)
+        query_btn.connect("clicked", self._on_scan_remote)
+        self._host_entry.add_suffix(query_btn)
+        g_cli.add(self._host_entry)
+        page.add(g_cli)
+
+        self._g_remote = Adw.PreferencesGroup(title="远端可挂载设备列表")
+        page.add(self._g_remote)
+
+        self._g_imported = Adw.PreferencesGroup(title="本机当前已挂载的远端 USB 设备")
+        page.add(self._g_imported)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._spinner.start() if busy else self._spinner.stop()
+        self._srv_switch.set_sensitive(not busy)
+
+    def _clear_group(self, grp: Adw.PreferencesGroup, rows: list[Gtk.Widget]):
+        for r in rows:
+            grp.remove(r)
+        rows.clear()
+
+    def refresh_async(self):
+        def worker():
+            ok, out, err = run_usbip(["status"], use_sudo=True, timeout=6)
+            if not ok:
+                ok, out, err = run_usbip(["status"], use_sudo=False, timeout=6)
+            st = {}
+            if ok and out:
+                try:
+                    st = json.loads(out)
+                except ValueError:
+                    pass
+            GLib.idle_add(self._apply_state, st, err if not ok else "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict, err: str):
+        self._syncing = True
+        try:
+            if not st:
+                self._srv_switch.set_subtitle(f"未部署 Wave 16 后端：{err or '请运行 Wave 16 系统脚本'}")
+                self._srv_switch.set_sensitive(False)
+                return False
+            installed = bool(st.get("installed"))
+            running = bool(st.get("daemon_running"))
+            self._srv_switch.set_sensitive(installed and not self._busy)
+            if self._srv_switch.get_active() != running:
+                self._srv_switch.set_active(running)
+            ips = " / ".join(st.get("ips") or []) or "无活跃 IP"
+            if not installed:
+                self._srv_switch.set_subtitle("未安装 usbip 工具（请运行 Wave 16 系统脚本）")
+            elif running:
+                self._srv_switch.set_subtitle(f"运行中 · 端口 TCP {st.get('port', 3240)} · {ips}")
+            else:
+                self._srv_switch.set_subtitle(f"已关闭（零后台占用）· 本机 IP: {ips}")
+
+            self._clear_group(self._g_local, self._local_rows)
+            devs = st.get("local_devices") or []
+            if not devs:
+                r = Adw.ActionRow(title="未检测到外部 USB 设备", subtitle="通过 USB-C 扩展坞插入外设后点击左上角刷新")
+                self._g_local.add(r)
+                self._local_rows.append(r)
+            else:
+                for d in devs:
+                    bid = d["busid"]
+                    bound = bool(d.get("bound"))
+                    r = Adw.ActionRow(
+                        title=f"{d.get('name', bid)} ({d.get('usbid', '')})",
+                        subtitle=f"Bus ID: {bid} · {'已共享给远端' if bound else '本机独占中'}",
+                    )
+                    btn = Gtk.Button(label="取消共享" if bound else "共享")
+                    btn.set_valign(Gtk.Align.CENTER)
+                    if bound:
+                        btn.add_css_class("destructive-action")
+                    btn.connect("clicked", lambda _b, b=bid, bd=bound: self._toggle_bind(b, bd))
+                    r.add_suffix(btn)
+                    self._g_local.add(r)
+                    self._local_rows.append(r)
+
+            self._clear_group(self._g_imported, self._import_rows)
+            imps = st.get("imported_ports") or []
+            if not imps:
+                r = Adw.ActionRow(title="暂无已挂载的远端设备", subtitle="在上方输入远端 IP 并扫描后可一键挂载")
+                self._g_imported.add(r)
+                self._import_rows.append(r)
+            else:
+                for imp in imps:
+                    pid = imp["port"]
+                    r = Adw.ActionRow(title=f"虚拟端口 Port {pid}", subtitle=imp.get("remote") or imp.get("desc", ""))
+                    btn = Gtk.Button(label="卸载")
+                    btn.add_css_class("destructive-action")
+                    btn.set_valign(Gtk.Align.CENTER)
+                    btn.connect("clicked", lambda _b, p=pid: self._detach_port(p))
+                    r.add_suffix(btn)
+                    self._g_imported.add(r)
+                    self._import_rows.append(r)
+        finally:
+            self._syncing = False
+        return False
+
+    def _on_srv_toggled(self, row, _):
+        if self._syncing or self._busy:
+            return
+        cmd = "server-on" if row.get_active() else "server-off"
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run_usbip([cmd], use_sudo=True, timeout=12)
+            GLib.idle_add(self._finish, ok, err, "USB/IP 服务端已开启" if cmd == "server-on" else "USB/IP 服务端已关闭")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_bind(self, busid: str, bound: bool):
+        self._set_busy(True)
+        cmd = "unbind" if bound else "bind"
+
+        def worker():
+            ok, _o, err = run_usbip([cmd, busid], use_sudo=True, timeout=10)
+            GLib.idle_add(self._finish, ok, err, f"已取消共享 {busid}" if bound else f"已共享 {busid}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_scan_remote(self, *_):
+        host = self._host_entry.get_text().strip()
+        if not host:
+            self._toast("请先输入远端主机 IP")
+            return
+        self._set_busy(True)
+
+        def worker():
+            ok, out, err = run_usbip(["remote-list", host], use_sudo=False, timeout=10)
+            GLib.idle_add(self._render_remote, host, ok, out, err)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_remote(self, host: str, ok: bool, out: str, err: str):
+        self._set_busy(False)
+        self._clear_group(self._g_remote, self._remote_rows)
+        if not ok:
+            self._toast(f"扫描失败：{err or '远端未开启 usbipd (3240)'}")
+            return False
+        found = []
+        for line in out.splitlines():
+            m = re.match(r"\s*([0-9]+-[0-9]+(?:\.[0-9]+)*)\s*:\s*(.+)", line)
+            if m:
+                found.append((m.group(1), m.group(2).strip()))
+        if not found:
+            r = Adw.ActionRow(title=f"{host} 暂无可挂载设备", subtitle="请在远端执行 usbip bind -b <busid>")
+            self._g_remote.add(r)
+            self._remote_rows.append(r)
+            return False
+        for bid, desc in found:
+            r = Adw.ActionRow(title=desc, subtitle=f"{host} · Bus ID: {bid}")
+            btn = Gtk.Button(label="挂载")
+            btn.add_css_class("suggested-action")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b, h=host, b=bid: self._attach_remote(h, b))
+            r.add_suffix(btn)
+            self._g_remote.add(r)
+            self._remote_rows.append(r)
+        self._toast(f"在 {host} 发现 {len(found)} 个可挂载 USB 设备")
+        return False
+
+    def _attach_remote(self, host: str, busid: str):
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run_usbip(["attach", host, busid], use_sudo=True, timeout=12)
+            GLib.idle_add(self._finish, ok, err, f"已挂载远端 USB 设备 {host} ({busid})")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _detach_port(self, port_id: int):
+        self._set_busy(True)
+
+        def worker():
+            ok, _o, err = run_usbip(["detach", str(port_id)], use_sudo=True, timeout=10)
+            GLib.idle_add(self._finish, ok, err, f"已卸载虚拟端口 Port {port_id}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish(self, ok: bool, err: str, ok_msg: str):
+        self._set_busy(False)
+        self._toast(ok_msg if ok else f"操作失败：{err}")
+        self.refresh_async()
+        return False
+
+
+class UsbipApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.UsbIpHub", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or UsbipWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(UsbipApp().run(sys.argv))

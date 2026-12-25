@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""TB710FU USB-C Portable Display Center (GTK4 + Libadwaita).
+
+Manages the Wave 8 composite USB-C portable monitor suite:
+- 5 Gbps No-Gateway USB-NCM link (10.42.44.1 <-> 10.42.44.10) + Auto-mounted Read-Only Driver Disk
+- One-click ARM64 Moonlight launch (3200x2000 @ 120Hz + Touch Input)
+- One-click macOS Zero-Install AirPlay Extended Display over USB-C
+- Virtual driver disk offline installer manager (/srv/TB710FU-Display/drive_files -> rebuild-img)
+- USB 3.0 HDMI Capture Card fullscreen portable monitor launcher (tb-hdmi-in)
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HOME = Path.home()
+DISP_BIN = "/usr/local/sbin/tb-usb-display"
+AIRPLAY_BIN = str(HOME / ".local/bin/tb-airplay")
+HDMI_IN_BIN = str(HOME / ".local/bin/tb-hdmi-in")
+MOONLIGHT_ID = "com.moonlight_stream.Moonlight"
+
+
+def run(cmd: list[str], timeout: int = 10) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def moonlight_installed() -> bool:
+    if shutil.which("moonlight"):
+        return True
+    ok, out, _ = run(["flatpak", "info", MOONLIGHT_ID], timeout=3)
+    return ok and bool(out)
+
+
+def collect_state() -> dict:
+    st: dict = {}
+    if Path(DISP_BIN).is_file():
+        ok, out, _ = run([DISP_BIN, "status"], timeout=4)
+        st["disp"] = json.loads(out) if (ok and out) else {"installed": False}
+        st["disp"]["installed"] = True
+    else:
+        st["disp"] = {"installed": False, "active": False, "peers": [], "drive_files": []}
+
+    ok, out, _ = run([AIRPLAY_BIN, "status"], timeout=3)
+    st["airplay"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([HDMI_IN_BIN, "status"], timeout=3)
+    st["hdmi"] = json.loads(out) if (ok and out) else {}
+
+    st["moonlight"] = moonlight_installed()
+    return st
+
+
+class UsbDisplayWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="USB 便携副屏中心")
+        self.set_default_size(670, 760)
+        self._syncing = False
+        self._busy = False
+        self._state: dict = {}
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref.set_tooltip_text("刷新 USB 副屏连接状态")
+        ref.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref)
+
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: USB-C Composite Portable Display ---
+        g_main = Adw.PreferencesGroup(
+            title="USB-C 一线直连副屏（5 Gbps 无网关 + 自动弹出驱动盘）",
+            description="插入电脑后同时提供免驱 5 Gbps 直连网卡（绝不抢电脑网络）与只读驱动盘 TB710FU_DSP（内置离线安装包）",
+        )
+        self._disp_sw = Adw.SwitchRow(
+            title="开启 USB-C 便携副屏模式",
+            subtitle="读取中…",
+        )
+        self._disp_sw.connect("notify::active", self._on_disp_toggled)
+        g_main.add(self._disp_sw)
+
+        self._peer_row = Adw.ActionRow(
+            title="直连电脑与 Moonlight 接收器",
+            subtitle="等待电脑通过 USB-C 接入…",
+        )
+        self._copy_ip_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        self._copy_ip_btn.set_valign(Gtk.Align.CENTER)
+        self._copy_ip_btn.set_tooltip_text("复制已连接电脑的 USB IP")
+        self._copy_ip_btn.connect("clicked", self._on_copy_peer_ip)
+        self._copy_ip_btn.set_visible(False)
+
+        self._ml_btn = Gtk.Button(label="启动 Moonlight")
+        self._ml_btn.add_css_class("suggested-action")
+        self._ml_btn.set_valign(Gtk.Align.CENTER)
+        self._ml_btn.connect("clicked", self._on_launch_moonlight)
+
+        self._peer_row.add_suffix(self._copy_ip_btn)
+        self._peer_row.add_suffix(self._ml_btn)
+        g_main.add(self._peer_row)
+
+        self._air_sw = Adw.SwitchRow(
+            title="Mac 零软件有线扩展副屏（AirPlay 2 走 USB-C）",
+            subtitle="开启后插上 Mac 即可在系统「屏幕镜像」选 TB710FU-3.2K 用作独立扩展屏",
+        )
+        self._air_sw.connect("notify::active", self._on_airplay_toggled)
+        g_main.add(self._air_sw)
+        page.add(g_main)
+
+        # --- Group 2: Offline Driver Disk Manager ---
+        g_drv = Adw.PreferencesGroup(
+            title="自动弹出驱动盘管理 (TB710FU_DSP)",
+            description="把任意 Windows / macOS / Linux 安装包放入源目录后点击「重新打包」，插任何电脑即自动弹出安装",
+        )
+        self._drv_row = Adw.ActionRow(
+            title="内置离线安装包清单",
+            subtitle="读取中…",
+        )
+        open_drv_btn = Gtk.Button(label="打开源目录")
+        open_drv_btn.set_valign(Gtk.Align.CENTER)
+        open_drv_btn.connect("clicked", self._on_open_drive_dir)
+
+        rebuild_btn = Gtk.Button(label="重新打包驱动盘")
+        rebuild_btn.set_valign(Gtk.Align.CENTER)
+        rebuild_btn.connect("clicked", self._on_rebuild_img)
+
+        self._drv_row.add_suffix(open_drv_btn)
+        self._drv_row.add_suffix(rebuild_btn)
+        g_drv.add(self._drv_row)
+        page.add(g_drv)
+
+        # --- Group 3: USB 3.0 HDMI Capture Card ---
+        g_hdmi = Adw.PreferencesGroup(
+            title="USB HDMI 采集卡便携显示器模式（对端绝对零软件）",
+            description="插入 MS2130 等 USB 3.0 HDMI 采集卡后，支持 Switch / PS5 / 相机 / 无权限办公本全屏低延迟直显 + 声音直通四扬声器",
+        )
+        self._hdmi_row = Adw.ActionRow(
+            title="外接 USB 视频采集卡状态",
+            subtitle="未检测到外接 USB HDMI 采集卡",
+        )
+        self._hdmi_btn = Gtk.Button(label="全屏打开显示器")
+        self._hdmi_btn.set_valign(Gtk.Align.CENTER)
+        self._hdmi_btn.connect("clicked", self._on_launch_hdmi)
+        self._hdmi_row.add_suffix(self._hdmi_btn)
+        g_hdmi.add(self._hdmi_row)
+        page.add(g_hdmi)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+        self._timer = GLib.timeout_add_seconds(3, self._on_tick)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        return False
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._spinner.start() if busy else self._spinner.stop()
+
+    def _on_tick(self):
+        if not self._busy:
+            self.refresh_async()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self):
+        def worker():
+            st = collect_state()
+            GLib.idle_add(self._apply_state, st)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict):
+        self._state = st
+        self._syncing = True
+        try:
+            d = st.get("disp", {})
+            active = bool(d.get("active"))
+            if self._disp_sw.get_active() != active:
+                self._disp_sw.set_active(active)
+
+            if not d.get("installed"):
+                self._disp_sw.set_subtitle("未部署 Wave 8 后端（请先运行 apply_wave8_system.sh）")
+            elif active:
+                spd = d.get("usb_speed") or "等待接线"
+                car = "已物理连线" if d.get("carrier") else "等待插线到电脑"
+                self._disp_sw.set_subtitle(f"已开启 · 平板 10.42.44.1 · {car} ({spd}) · 驱动盘 TB710FU_DSP 就绪")
+            else:
+                self._disp_sw.set_subtitle("已关闭 · 开启后插上电脑同时获得 5 Gbps 直连与自动弹出离线安装盘")
+
+            peers = d.get("peers") or []
+            ml_ok = bool(st.get("moonlight"))
+            self._ml_btn.set_sensitive(ml_ok)
+            self._ml_btn.set_label("启动 Moonlight" if ml_ok else "Moonlight 安装中…")
+            if peers:
+                p0 = peers[0]
+                hn = f" ({p0['host']})" if p0.get("host") else ""
+                self._peer_row.set_subtitle(f"已连入电脑：{p0['ip']}{hn} · 在 Moonlight 添加 {p0['ip']} 即可 3.2K 120Hz 扩展副屏")
+                self._copy_ip_btn.set_visible(True)
+            elif active:
+                self._peer_row.set_subtitle("通道已就绪（平板 10.42.44.1）：用 USB-C 线连电脑，电脑盘符弹出后双击运行，随后点击右侧启动 Moonlight")
+                self._copy_ip_btn.set_visible(False)
+            else:
+                self._peer_row.set_subtitle("Moonlight 已就绪（支持 3200×2000 @ 120Hz 与多点触控）；开启上方 USB 模式或直接局域网可用" if ml_ok else "正在安装 ARM64 Moonlight Flatpak…")
+                self._copy_ip_btn.set_visible(False)
+
+            air = st.get("airplay", {})
+            a_on = bool(air.get("running"))
+            if self._air_sw.get_active() != a_on:
+                self._air_sw.set_active(a_on)
+
+            files = d.get("drive_files") or []
+            mb = d.get("drive_img_mb", 0)
+            if files:
+                preview = " · ".join(files[:4]) + (f" 等 {len(files)} 个文件" if len(files) > 4 else "")
+                self._drv_row.set_subtitle(f"虚拟盘 {mb} MB (FAT32 只读) · {preview}")
+            else:
+                self._drv_row.set_subtitle("尚未生成驱动盘镜像（运行 apply_wave8_system.sh 自动打包 Apollo 离线安装包）")
+
+            hd = st.get("hdmi", {})
+            devs = hd.get("devices") or []
+            if devs:
+                aud_tag = " + USB音频直通" if hd.get("audio_source") else ""
+                self._hdmi_row.set_subtitle(f"已检测到采集卡：{devs[0]['name']} ({devs[0]['dev']}){aud_tag}")
+                self._hdmi_btn.set_sensitive(True)
+            else:
+                self._hdmi_row.set_subtitle("未检测到 USB HDMI 采集卡（插入 MS2130 等采集卡后自动亮起）")
+                self._hdmi_btn.set_sensitive(False)
+        finally:
+            self._syncing = False
+        return False
+
+    def _run_bg(self, cmd: list[str], ok_msg: str, timeout: int = 20):
+        self._set_busy(True)
+        def worker():
+            ok, _o, err = run(cmd, timeout=timeout)
+            GLib.idle_add(self._done, ok, err, ok_msg)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _done(self, ok: bool, err: str, ok_msg: str):
+        self._set_busy(False)
+        self._toast(ok_msg if ok else f"操作失败：{err or '请检查 USB 状态或权限'}")
+        self.refresh_async()
+        return False
+
+    def _on_disp_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg(
+            ["sudo", "-n", DISP_BIN, cmd],
+            "USB-C 便携副屏模式已开启（5Gbps 无网关 + 驱动盘已挂出）" if cmd == "on" else "已关闭 USB-C 副屏模式",
+        )
+
+    def _on_airplay_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg([AIRPLAY_BIN, cmd], "AirPlay 2 接收已开启（Mac 屏幕镜像选 TB710FU-3.2K）" if cmd == "on" else "已关闭 AirPlay 2 接收")
+
+    def _on_copy_peer_ip(self, *_):
+        peers = self._state.get("disp", {}).get("peers") or []
+        if peers:
+            ip = peers[0]["ip"]
+            disp = Gdk.Display.get_default()
+            if disp:
+                disp.get_clipboard().set(ip)
+                self._toast(f"已复制电脑 USB IP：{ip}")
+
+    def _on_launch_moonlight(self, *_):
+        if shutil.which("moonlight"):
+            cmd = ["moonlight"]
+        else:
+            cmd = ["flatpak", "run", MOONLIGHT_ID]
+        try:
+            subprocess.Popen(cmd, start_new_session=True)
+            self._toast("正在启动 Moonlight 接收端…")
+        except Exception as exc:
+            self._toast(f"启动 Moonlight 失败：{exc}")
+
+    def _on_open_drive_dir(self, *_):
+        d = Path(self._state.get("disp", {}).get("drive_files_dir") or "/srv/TB710FU-Display/drive_files")
+        if d.is_dir():
+            subprocess.Popen(["xdg-open", str(d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            self._toast("目录尚未初始化，请先运行 Wave 8 部署脚本")
+
+    def _on_rebuild_img(self, *_):
+        self._run_bg(["sudo", "-n", DISP_BIN, "rebuild-img"], "虚拟驱动盘镜像已重新打包完成", timeout=35)
+
+    def _on_launch_hdmi(self, *_):
+        try:
+            subprocess.Popen([HDMI_IN_BIN, "open"], start_new_session=True)
+            self._toast("已启动 USB 采集卡便携显示器全屏模式")
+        except Exception as exc:
+            self._toast(f"启动失败：{exc}")
+
+
+class UsbDisplayApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.UsbDisplayCenter", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or UsbDisplayWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(UsbDisplayApp().run(sys.argv))

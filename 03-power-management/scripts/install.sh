@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TB710FU Power Management V2.4 Safe Atomic Installer
+# TB710FU Power Management V2.5 Safe Atomic Installer
 # - Zero disruption to active GNOME Wayland, network, audio, Bluetooth, USB/DP, or apps
 # - Supports --dry-run (can run without sudo for preflight verification)
 # - Creates complete timestamped backup before changing any system file
@@ -37,6 +37,13 @@ if [[ -f "$USB_POLICY" ]]; then
 fi
 python3 "$REPO_DIR/src/tb_powerd.py" --dry-run --once >/dev/null
 echo "  [OK] 脚本语法与状态机自检通过"
+for bin in pactl pacat amixer; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    echo "  [OK] 音频工具就绪: $(command -v "$bin")"
+  else
+    echo "  [WARN] 未找到 $bin（V2.5 休眠扬声器静音折叠将自动降级）"
+  fi
+done
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo ""
@@ -85,15 +92,15 @@ for bak in /usr/lib/systemd/system-sleep/tb710fu-*; do
   [[ -e "$bak" ]] || continue
   cp -a "$bak" "$BACKUP_DIR/" 2>/dev/null || true
 done
-echo "v2.4-pre-upgrade" > "$BACKUP_DIR/META"
+echo "v2.5-pre-upgrade" > "$BACKUP_DIR/META"
 
-echo "=== [2/5] 安装 tb-powerd V2.4、tb-powerctl 与统一配置 ==="
+echo "=== [2/5] 安装 tb-powerd V2.5、tb-powerctl 与统一配置 ==="
 install -m 0755 "$REPO_DIR/src/tb_powerd.py" /usr/local/sbin/tb-powerd.py
 install -m 0755 "$REPO_DIR/src/tb_powerctl.py" /usr/local/bin/tb-powerctl
 install -m 0644 "$REPO_DIR/config/tb-powerd.conf" /etc/tb-powerd.conf
 install -m 0644 "$REPO_DIR/systemd/tb-powerd.service" /etc/systemd/system/tb-powerd.service
 
-echo "=== [3/5] 安装 V2.4 sleep hook 与 ADSP 传感器休眠联动单元 ==="
+echo "=== [3/5] 安装 V2.5 sleep hook 与 ADSP 传感器休眠联动单元 ==="
 rm -f /etc/systemd/logind.conf.d/99-tb-nosleep.conf
 rm -f /usr/lib/systemd/system-sleep/tb710fu-suspend-power \
       /usr/lib/systemd/system-sleep/tb710fu-pogo-sleep \
@@ -153,5 +160,5 @@ systemctl is-active --quiet tb-powerd.service && echo "  [OK] tb-powerd.service 
 systemctl is-active --quiet iio-sensor-proxy.service && echo "  [OK] iio-sensor-proxy.service 未受打扰，继续运行"
 /usr/local/bin/tb-powerctl status
 echo ""
-echo "V2.4 安装完成！可运行 'sudo tb-powerctl standby-audit' 查看当前 qcom_stats 基线；"
+echo "V2.5 安装完成！可运行 'sudo tb-powerctl standby-audit' 查看当前 AW882xx/LPASS/qcom_stats 基线；"
 echo "如需一键回滚，执行: sudo $REPO_DIR/scripts/rollback.sh"

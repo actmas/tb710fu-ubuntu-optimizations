@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# TB710FU Unified system-sleep hook (V2.4 — Standby Deep-Collapse)
+# TB710FU Unified system-sleep hook (V2.5 — Full Audio/LPASS/ADSP Deep-Collapse)
 # - Safety Red Line: Preserves GPU/GMU pinned ON (prevents GMU fence timeout;
 #   adreno_system_suspend unconditionally calls pm_runtime_force_suspend in s2idle)
 # - Safety Red Line: Preserves USB/PHY autosuspend_delay_ms=5000 contract with
 #   tb-usb-idle-safe & tb-qmp-presleep (guard.py / launch.py)
-# - Opt 1 (V2.4): Pre-suspend collapse of SoundWire/WCD9390/LPASS audio chain
+# - Opt 1 (V2.4/V2.5): Pre-suspend collapse of SoundWire/WCD9390/LPASS audio chain
 #   (5-tier cascade: sdw:* -> sdw-master-* -> 6ad0000/6d30000.soundwire ->
-#   6ac0000/6ae0000/6d44000.codec + 6e80000.pinctrl), full exact restore on wake
+#   6ac0000/6ae0000/6d44000.codec + 6e80000.pinctrl), full exact restore on wake.
+#   V2.5 decouples SoundWire gating from card0/pcm0p (SECONDARY TDM on main TLMM,
+#   quiesced separately by tb-powerd) and records pcm0p + AW882xx shutdown telemetry.
 # - Opt 4a (V2.4): Masks mhi0/power/wakeup during s2idle (restored on wake)
 # - Unbinds/rebinds pogo-keyboard & logs per-cycle power + qcom_stats (AOSD/CXSD)
 #   telemetry to /var/log/tb-power-v2-cycles.jsonl
@@ -109,10 +111,16 @@ restore_manifest() {
   done < "$STATE_DIR/$manifest"
 }
 
-audio_pcm_running() {
+soundwire_pcm_running() {
   local f state
   for f in "$PROC_ROOT"/asound/card*/pcm*/sub*/status; do
     [ -r "$f" ] || continue
+    # card0/pcm0p is MultiMedia1 -> SECONDARY_TDM (main TLMM f100000.pinctrl +
+    # I2C AW882xx amps), completely independent of WCD9390 SoundWire/LPASS LPI nodes.
+    # Only codec/SoundWire PCMs (pcm1p/pcm2c) or external cards gate SoundWire collapse.
+    case "$f" in
+      */asound/card0/pcm0p/sub*/status) continue ;;
+    esac
     state="$(head -n 1 "$f" 2>/dev/null || true)"
     case "$state" in
       *RUNNING*|*DRAINING*) return 0 ;;
@@ -122,8 +130,8 @@ audio_pcm_running() {
 }
 
 collapse_soundwire_pre() {
-  if audio_pcm_running; then
-    log_msg "pre: LPASS/SoundWire collapse skipped (ALSA PCM active)"
+  if soundwire_pcm_running; then
+    log_msg "pre: LPASS/SoundWire collapse skipped (SoundWire/codec ALSA PCM active)"
     echo "skipped_pcm_active" > "$STATE_DIR/lpass_collapse_mode"
     return 0
   fi
@@ -196,7 +204,16 @@ collapse_soundwire_pre() {
   done
   echo "${all_susp}" > "$STATE_DIR/lpass_all_suspended"
   echo "${elapsed_ms}" > "$STATE_DIR/lpass_collapse_ms"
-  log_msg "pre: LPASS/SoundWire collapse all_susp=${all_susp} elapsed=${elapsed_ms}ms adsp_use=${adsp_use}${summary}"
+  if [ "$all_susp" -eq 1 ]; then
+    echo "collapsed" > "$STATE_DIR/lpass_collapse_mode"
+  else
+    echo "partial" > "$STATE_DIR/lpass_collapse_mode"
+  fi
+  local pcm0p_st="missing"
+  if [ -r "$PROC_ROOT/asound/card0/pcm0p/sub0/status" ]; then
+    pcm0p_st="$(head -n 1 "$PROC_ROOT/asound/card0/pcm0p/sub0/status" 2>/dev/null | sed 's/^state:[[:space:]]*//')"
+  fi
+  log_msg "pre: LPASS/SoundWire collapse all_susp=${all_susp} elapsed=${elapsed_ms}ms pcm0p=${pcm0p_st} adsp_use=${adsp_use}${summary}"
 }
 
 restore_soundwire_post() {
@@ -239,9 +256,11 @@ case "${1:-}" in
     done
 
     t_settle_0="$(date +%s%3N)"
-    # 3. V2.4 Opt 1: Collapse SoundWire / WCD9390 / LPASS audio chain before s2idle.
+    # 3. V2.4/V2.5 Opt 1: Collapse SoundWire / WCD9390 / LPASS audio chain before s2idle.
     if [ "$(read_conf_bool standby collapse_soundwire_audio 1)" = "1" ]; then
       collapse_soundwire_pre
+    else
+      echo "disabled" > "$STATE_DIR/lpass_collapse_mode"
     fi
     t_settle_1="$(date +%s%3N)"
     # Ensure at least 200ms settle for USB/PHY as in V2 baseline without adding extra delay.
@@ -346,6 +365,31 @@ for dev in ("6ad0000.soundwire", "6d30000.soundwire", "6ac0000.codec", "6ae0000.
     if p.exists():
         lpass_states[dev] = r(p)
 
+pcm0p_raw = r(P / "asound/card0/pcm0p/sub0/status")
+pcm0p_first = pcm0p_raw.splitlines()[0].strip() if pcm0p_raw else "missing"
+pcm0p_state = pcm0p_first.split(":", 1)[1].strip() if pcm0p_first.startswith("state:") else pcm0p_first
+
+aw_stopped = 0
+aw_total = 0
+for addr in ("0-0034", "0-0035", "0-0036", "0-0037"):
+    rp = S / "bus/i2c/devices" / addr / "reg"
+    if not rp.is_file():
+        continue
+    aw_total += 1
+    r01 = r04 = None
+    try:
+        for line in rp.read_text(errors="replace").splitlines():
+            if line.startswith("reg:0x01="):
+                r01 = int(line.split("=", 1)[1].strip(), 16)
+            elif line.startswith("reg:0x04="):
+                r04 = int(line.split("=", 1)[1].strip(), 16)
+            if r01 is not None and r04 is not None:
+                break
+    except (OSError, ValueError):
+        pass
+    if r01 is not None and r04 is not None and (r01 & 0x0211) == 0 and (r04 & 0x0003) == 0x0003:
+        aw_stopped += 1
+
 d = {
   "ts": time.time(),
   "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -360,8 +404,12 @@ d = {
   "fail": r(S / "power/suspend_stats/fail"),
   "bt_soft_blocked": bt_blocked,
   "mhi0_wakeup": r(S / "bus/mhi/devices/mhi0/power/wakeup"),
+  "pcm0p_state": pcm0p_state,
+  "aw882xx_stopped": aw_stopped,
+  "aw882xx_total": aw_total,
   "adsp_use": r(S / "bus/platform/devices/6800000.remoteproc/power/runtime_usage"),
   "lpass_states": lpass_states,
+  "lpass_collapse_mode": r(ST / "lpass_collapse_mode"),
   "lpass_all_suspended": r(ST / "lpass_all_suspended"),
   "lpass_collapse_ms": r(ST / "lpass_collapse_ms"),
   "qcom_stats": parse_qcom_stats(),
@@ -478,6 +526,7 @@ post = {
   "status": r(S / "class/power_supply/battery/status"),
   "succ": r(S / "power/suspend_stats/success"),
   "fail": r(S / "power/suspend_stats/fail"),
+  "adsp_use": r(S / "bus/platform/devices/6800000.remoteproc/power/runtime_usage"),
   "qcom_stats": parse_qcom_stats(),
 }
 

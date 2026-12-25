@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+"""TB710FU Wi-Fi 7 Dual-Channel Concurrent Hotspot Control Panel (GTK4 + Libadwaita).
+
+Features:
+- Real-time ON/OFF switch, dual-channel concurrency & host TUN/VPN proxy inheritance badge
+- Live connected clients list (hostname, IP, MAC, signal dBm, TX/RX bitrate, RX/TX traffic, uptime)
+- Edit SSID, password (with visibility toggle & generator), Wi-Fi 7/6/2.4G mode, proxy inheritance mode
+- Crisp built-in ISO/IEC 18004 QR Code (WIFI:T:WPA;S:...;P:...;;) for instant phone scan-to-join
+"""
+import json
+import os
+import re
+import secrets
+import string
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HELPER = "/usr/local/sbin/tb-wifi-ap"
+AP_IF = "ap0"
+LEASES_PATH = Path("/run/tb-wifi-ap/dnsmasq.leases")
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python ISO/IEC 18004 QR Code Encoder (Byte Mode, ECC Level L, V1-V6)
+# Verified against OpenCV QRCodeDetector. Supports up to 134 UTF-8 bytes.
+# ---------------------------------------------------------------------------
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x
+    _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_gen_poly(nsym: int) -> list[int]:
+    g = [1]
+    for i in range(nsym):
+        ng = [0] * (len(g) + 1)
+        f = _GF_EXP[i]
+        for j, coeff in enumerate(g):
+            ng[j] ^= coeff
+            ng[j + 1] ^= _gf_mul(coeff, f)
+        g = ng
+    return g
+
+
+def _rs_encode(data: list[int], nsym: int) -> list[int]:
+    gen = _rs_gen_poly(nsym)
+    res = list(data) + [0] * nsym
+    for i in range(len(data)):
+        coef = res[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                res[i + j] ^= _gf_mul(gen[j], coef)
+    return res[len(data):]
+
+
+# (version, size, total_data_cw, ec_cw_per_block, num_blocks, align_coords)
+_QR_VERSIONS_L = [
+    (1, 21,  19,  7, 1, []),
+    (2, 25,  34, 10, 1, [6, 18]),
+    (3, 29,  55, 15, 1, [6, 22]),
+    (4, 33,  80, 20, 1, [6, 26]),
+    (5, 37, 108, 26, 1, [6, 30]),
+    (6, 41, 136, 18, 2, [6, 34]),
+]
+
+# Precomputed 15-bit format strings for ECC Level L (01) and mask 0..7
+def _format_bits(mask: int) -> int:
+    data = (0b01 << 3) | mask
+    rem = data << 10
+    for bit in range(14, 9, -1):
+        if rem & (1 << bit):
+            rem ^= 0x537 << (bit - 10)
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def _mask_cond(mask: int, r: int, c: int) -> bool:
+    if mask == 0:
+        return (r + c) % 2 == 0
+    if mask == 1:
+        return r % 2 == 0
+    if mask == 2:
+        return c % 3 == 0
+    if mask == 3:
+        return (r + c) % 3 == 0
+    if mask == 4:
+        return ((r // 2) + (c // 3)) % 2 == 0
+    if mask == 5:
+        return ((r * c) % 2) + ((r * c) % 3) == 0
+    if mask == 6:
+        return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+    return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+
+
+def _qr_penalty(mat: list[list[int]]) -> int:
+    n = len(mat)
+    score = 0
+    for r in range(n):
+        run = 1
+        for c in range(1, n):
+            if mat[r][c] == mat[r][c - 1]:
+                run += 1
+                if run == 5:
+                    score += 3
+                elif run > 5:
+                    score += 1
+            else:
+                run = 1
+    for c in range(n):
+        run = 1
+        for r in range(1, n):
+            if mat[r][c] == mat[r - 1][c]:
+                run += 1
+                if run == 5:
+                    score += 3
+                elif run > 5:
+                    score += 1
+            else:
+                run = 1
+    for r in range(n - 1):
+        for c in range(n - 1):
+            v = mat[r][c]
+            if v == mat[r][c + 1] == mat[r + 1][c] == mat[r + 1][c + 1]:
+                score += 3
+    dark = sum(sum(row) for row in mat)
+    score += abs(dark * 20 - n * n * 10) // (n * n) * 10
+    return score
+
+
+def encode_qr_matrix(text: str) -> list[list[int]] | None:
+    payload = text.encode("utf-8")
+    spec = None
+    for s in _QR_VERSIONS_L:
+        # 4-bit mode + 8-bit length + payload bytes <= total_data_cw
+        if len(payload) + 2 <= s[2]:
+            spec = s
+            break
+    if spec is None:
+        return None
+    ver, size, data_cw, ec_per_blk, nblocks, align = spec
+
+    # Build bit stream (byte mode 0100)
+    bits: list[int] = []
+    def push_bits(val: int, width: int):
+        for b in range(width - 1, -1, -1):
+            bits.append((val >> b) & 1)
+
+    push_bits(0b0100, 4)
+    push_bits(len(payload), 8)
+    for byte in payload:
+        push_bits(byte, 8)
+    max_bits = data_cw * 8
+    term = min(4, max_bits - len(bits))
+    push_bits(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    codewords = []
+    for i in range(0, len(bits), 8):
+        b = 0
+        for j in range(8):
+            b = (b << 1) | bits[i + j]
+        codewords.append(b)
+    pad_bytes = (0xEC, 0x11)
+    pi = 0
+    while len(codewords) < data_cw:
+        codewords.append(pad_bytes[pi & 1])
+        pi += 1
+
+    # Split into blocks and compute RS ECC
+    blk_len = data_cw // nblocks
+    data_blocks = [codewords[i * blk_len:(i + 1) * blk_len] for i in range(nblocks)]
+    ec_blocks = [_rs_encode(blk, ec_per_blk) for blk in data_blocks]
+    final_cw: list[int] = []
+    for i in range(blk_len):
+        for b in range(nblocks):
+            final_cw.append(data_blocks[b][i])
+    for i in range(ec_per_blk):
+        for b in range(nblocks):
+            final_cw.append(ec_blocks[b][i])
+
+    # Place function patterns
+    base = [[-1] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def set_func(r: int, c: int, val: int):
+        if 0 <= r < size and 0 <= c < size:
+            base[r][c] = val
+            func[r][c] = True
+
+    def place_finder(tr: int, tc: int):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = tr + dr, tc + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                if dr in (-1, 7) or dc in (-1, 7):
+                    set_func(r, c, 0)
+                elif dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4):
+                    set_func(r, c, 1)
+                else:
+                    set_func(r, c, 0)
+
+    place_finder(0, 0)
+    place_finder(0, size - 7)
+    place_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        set_func(6, i, 1 if i % 2 == 0 else 0)
+        set_func(i, 6, 1 if i % 2 == 0 else 0)
+
+    for ar in align:
+        for ac in align:
+            if func[ar][ac]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    v = 1 if (max(abs(dr), abs(dc)) in (0, 2)) else 0
+                    set_func(ar + dr, ac + dc, v)
+
+    # Reserve format areas + dark module
+    for i in range(9):
+        if not func[8][i]:
+            set_func(8, i, 0)
+        if not func[i][8]:
+            set_func(i, 8, 0)
+    for i in range(8):
+        set_func(8, size - 1 - i, 0)
+        set_func(size - 1 - i, 8, 0)
+    set_func(4 * ver + 9, 8, 1)
+
+    # Zig-zag data bit placement
+    all_bits = []
+    for cw in final_cw:
+        for b in range(7, -1, -1):
+            all_bits.append((cw >> b) & 1)
+    bi = 0
+    col = size - 1
+    upward = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not func[r][c]:
+                    base[r][c] = all_bits[bi] if bi < len(all_bits) else 0
+                    bi += 1
+        col -= 2
+        upward = not upward
+
+    # Pick lowest-penalty mask
+    best_mat = None
+    best_score = 10**9
+    for mask in range(8):
+        cand = [row[:] for row in base]
+        for r in range(size):
+            for c in range(size):
+                if not func[r][c] and _mask_cond(mask, r, c):
+                    cand[r][c] ^= 1
+        fb = _format_bits(mask)
+        # Format bits around top-left finder
+        coords1 = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+                   (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+        coords2 = [(size - 1, 8), (size - 2, 8), (size - 3, 8), (size - 4, 8),
+                   (size - 5, 8), (size - 6, 8), (size - 7, 8),
+                   (8, size - 8), (8, size - 7), (8, size - 6), (8, size - 5),
+                   (8, size - 4), (8, size - 3), (8, size - 2), (8, size - 1)]
+        for i in range(15):
+            bit = (fb >> (14 - i)) & 1
+            r1, c1 = coords1[i]
+            r2, c2 = coords2[i]
+            cand[r1][c1] = bit
+            cand[r2][c2] = bit
+        sc = _qr_penalty(cand)
+        if sc < best_score:
+            best_score = sc
+            best_mat = cand
+    return best_mat
+
+
+def wifi_qr_payload(ssid: str, psk: str) -> str:
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
+    return f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(psk)};;"
+
+
+# ---------------------------------------------------------------------------
+# Backend Helpers
+# ---------------------------------------------------------------------------
+def run_helper(args: list[str], use_sudo: bool = False, timeout: int = 20) -> tuple[bool, str, str]:
+    cmd = (["sudo", "-n", HELPER] if use_sudo else [HELPER]) + args
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def fmt_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} GB"
+
+
+def fmt_speed(bps: float) -> str:
+    val = max(0.0, bps)
+    if val < 1024.0:
+        return f"{int(val)} B/s"
+    if val < 1024.0 * 1024.0:
+        return f"{val / 1024.0:.1f} KB/s"
+    return f"{val / (1024.0 * 1024.0):.2f} MB/s"
+
+
+def fmt_duration(sec: int) -> str:
+    if sec < 60:
+        return f"{sec}秒"
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}小时{m:02d}分"
+    return f"{m}分{s:02d}秒"
+
+
+def read_rich_clients() -> list[dict]:
+    """Combine `iw dev ap0 station dump`, dnsmasq leases, and ARP table."""
+    clients: dict[str, dict] = {}
+    if not Path(f"/sys/class/net/{AP_IF}").exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["iw", "dev", AP_IF, "station", "dump"],
+            text=True, capture_output=True, timeout=3,
+        ).stdout
+    except Exception:
+        out = ""
+
+    cur = None
+    for line in out.splitlines():
+        m = re.match(r"Station\s+([0-9a-f:]{17})", line, re.I)
+        if m:
+            mac = m.group(1).lower()
+            cur = {
+                "mac": mac,
+                "ip": "",
+                "host": "",
+                "signal_dbm": None,
+                "rx_bytes": 0,
+                "tx_bytes": 0,
+                "rx_bitrate": "",
+                "tx_bitrate": "",
+                "connected_sec": 0,
+            }
+            clients[mac] = cur
+            continue
+        if not cur:
+            continue
+        s = line.strip()
+        if s.startswith("signal:"):
+            ms = re.search(r"(-?\d+)", s)
+            if ms:
+                v = int(ms.group(1))
+                if v < 0:
+                    cur["signal_dbm"] = v
+        elif (s.startswith("avg ack signal:") or s.startswith("last ack signal:")) and cur["signal_dbm"] is None:
+            ms = re.search(r"(-?\d+)", s)
+            if ms:
+                v = int(ms.group(1))
+                if v < 0:
+                    cur["signal_dbm"] = v
+        elif s.startswith("rx bytes:"):
+            cur["rx_bytes"] = int(s.split(":", 1)[1].strip() or 0)
+        elif s.startswith("tx bytes:"):
+            cur["tx_bytes"] = int(s.split(":", 1)[1].strip() or 0)
+        elif s.startswith("tx bitrate:"):
+            cur["tx_bitrate"] = s.split(":", 1)[1].strip().split(" ")[0] + " Mbps"
+        elif s.startswith("rx bitrate:"):
+            cur["rx_bitrate"] = s.split(":", 1)[1].strip().split(" ")[0] + " Mbps"
+        elif s.startswith("connected time:"):
+            mc = re.search(r"(\d+)", s)
+            if mc:
+                cur["connected_sec"] = int(mc.group(1))
+
+    if LEASES_PATH.is_file():
+        try:
+            for line in LEASES_PATH.read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    mac = parts[1].lower()
+                    if mac in clients:
+                        clients[mac]["ip"] = parts[2]
+                        clients[mac]["host"] = "" if parts[3] == "*" else parts[3]
+        except OSError:
+            pass
+
+    # Fallback IP lookup via /proc/net/arp if DHCP lease missing
+    try:
+        for line in Path("/proc/net/arp").read_text().splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 6 and parts[5] == AP_IF:
+                mac = parts[3].lower()
+                if mac in clients and not clients[mac]["ip"]:
+                    clients[mac]["ip"] = parts[0]
+    except OSError:
+        pass
+
+    return list(clients.values())
+
+
+# ---------------------------------------------------------------------------
+# GTK4 + Libadwaita UI
+# ---------------------------------------------------------------------------
+MODE_KEYS = ["wifi6", "2g", "wifi7"]
+MODE_LABELS = [
+    "Wi-Fi 6 · 5 GHz 80 MHz（推荐 · WPA2/WPA3 全兼容）",
+    "2.4 GHz 独立双射频超稳模式（上游 5G 漫游零干扰）",
+    "Wi-Fi 7 · 5 GHz 80 MHz（实验 · 仅 WPA3-SAE）",
+]
+ROUTE_KEYS = ["inherit", "direct"]
+ROUTE_LABELS = [
+    "继承本机代理（默认 · 实时跟随 TUN/VPN）",
+    "强制直连（绕过本机代理）",
+]
+CHAN_KEYS = ["auto", "36", "40", "44", "48", "1", "6", "11"]
+CHAN_LABELS = [
+    "自动避让双信道（推荐 · 优选 UNII-1 满功率）",
+    "5 GHz · CH 36 (5180 MHz · 80MHz · 满功率 18 dBm)",
+    "5 GHz · CH 40 (5200 MHz · 80MHz · 满功率 18 dBm)",
+    "5 GHz · CH 44 (5220 MHz · 80MHz · 满功率 18 dBm)",
+    "5 GHz · CH 48 (5240 MHz · 80MHz · 满功率 18 dBm)",
+    "2.4 GHz · CH 1 (2412 MHz · DBS 超稳模式)",
+    "2.4 GHz · CH 6 (2437 MHz · DBS 超稳模式)",
+    "2.4 GHz · CH 11 (2462 MHz · DBS 超稳模式)",
+]
+
+
+class QrWidget(Gtk.DrawingArea):
+    def __init__(self, size_px: int = 176):
+        super().__init__()
+        self._matrix: list[list[int]] | None = None
+        self.set_content_width(size_px)
+        self.set_content_height(size_px)
+        self.set_draw_func(self._on_draw)
+
+    def set_text(self, text: str):
+        self._matrix = encode_qr_matrix(text)
+        self.queue_draw()
+
+    def _on_draw(self, _area, cr, width, height):
+        # Always draw crisp white background (quiet zone) for dark & light themes
+        cr.set_source_rgb(1.0, 1.0, 1.0)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+        if not self._matrix:
+            return
+        n = len(self._matrix)
+        quiet = 3
+        total = n + quiet * 2
+        cell = min(width, height) / total
+        ox = (width - cell * total) / 2.0
+        oy = (height - cell * total) / 2.0
+        cr.set_source_rgb(0.07, 0.07, 0.09)
+        for r in range(n):
+            row = self._matrix[r]
+            for c in range(n):
+                if row[c]:
+                    cr.rectangle(ox + (c + quiet) * cell, oy + (r + quiet) * cell, cell + 0.35, cell + 0.35)
+        cr.fill()
+
+
+class WifiApWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="TB710FU 并发热点管理")
+        self.set_default_size(640, 780)
+        self._state: dict = {}
+        self._busy = False
+        self._syncing_controls = False
+        self._form_dirty = False
+        self._client_rows: list[Gtk.Widget] = []
+        self._prev_traffic: dict[str, tuple[float, int, int]] = {}
+
+        self._toast_overlay = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+
+        header = Adw.HeaderBar()
+        refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        refresh_btn.set_tooltip_text("立即刷新状态与已连接设备")
+        refresh_btn.connect("clicked", lambda *_: self.refresh_async(force_form=False))
+        header.pack_start(refresh_btn)
+
+        self._scan_btn = Gtk.Button(label="信道诊断")
+        self._scan_btn.set_tooltip_text("扫描周边 2.4G / 5G Wi-Fi 拥堵度并推荐最佳满功率信道")
+        self._scan_btn.connect("clicked", self._on_scan_channels)
+        header.pack_end(self._scan_btn)
+
+        self._spinner = Gtk.Spinner()
+        header.pack_end(self._spinner)
+        toolbar_view.add_top_bar(header)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: Live Status & Switch ---
+        grp_status = Adw.PreferencesGroup(
+            title="运行状态与扫码连接",
+            description="WCN7850 硬件双信道并发（连着 Wi-Fi 同时发射独立热点）",
+        )
+
+        self._switch_row = Adw.SwitchRow(
+            title="开启并发热点",
+            subtitle="正在读取状态…",
+        )
+        self._switch_row.connect("notify::active", self._on_switch_toggled)
+        grp_status.add(self._switch_row)
+
+        self._proxy_row = Adw.ActionRow(
+            title="代理继承状态",
+            subtitle="检测中…",
+        )
+        self._proxy_badge = Gtk.Label(label="--")
+        self._proxy_badge.add_css_class("caption-heading")
+        self._proxy_badge.set_valign(Gtk.Align.CENTER)
+        self._proxy_row.add_suffix(self._proxy_badge)
+        grp_status.add(self._proxy_row)
+
+        # QR + Quick Copy box inside an ActionRow/ExpanderRow
+        self._qr_expander = Adw.ExpanderRow(
+            title="手机扫码一键连接",
+            subtitle="展开二维码，微信/相机扫码直接连入当前热点",
+        )
+        self._qr_expander.set_expanded(True)
+
+        qr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        qr_box.set_margin_top(12)
+        qr_box.set_margin_bottom(12)
+        qr_box.set_margin_start(16)
+        qr_box.set_margin_end(16)
+
+        self._qr_widget = QrWidget(164)
+        qr_frame = Gtk.Frame()
+        qr_frame.set_child(self._qr_widget)
+        qr_box.append(qr_frame)
+
+        info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        info_col.set_valign(Gtk.Align.CENTER)
+        info_col.set_hexpand(True)
+
+        self._qr_ssid_lbl = Gtk.Label(xalign=0, label="名称：--")
+        self._qr_ssid_lbl.add_css_class("heading")
+        self._qr_psk_lbl = Gtk.Label(xalign=0, label="密码：--")
+        self._qr_psk_lbl.set_selectable(True)
+        self._qr_net_lbl = Gtk.Label(xalign=0, label="网关：192.168.77.1 · 网段 192.168.77.0/24")
+        self._qr_net_lbl.add_css_class("dim-label")
+        self._qr_net_lbl.set_wrap(True)
+
+        copy_btn = Gtk.Button(label="复制热点名称与密码")
+        copy_btn.set_halign(Gtk.Align.START)
+        copy_btn.connect("clicked", self._on_copy_creds)
+
+        info_col.append(self._qr_ssid_lbl)
+        info_col.append(self._qr_psk_lbl)
+        info_col.append(self._qr_net_lbl)
+        info_col.append(copy_btn)
+        qr_box.append(info_col)
+
+        qr_row = Gtk.ListBoxRow()
+        qr_row.set_activatable(False)
+        qr_row.set_selectable(False)
+        qr_row.set_child(qr_box)
+        self._qr_expander.add_row(qr_row)
+        grp_status.add(self._qr_expander)
+        page.add(grp_status)
+
+        # --- Group 2: SSID / Password / Mode Configuration ---
+        grp_cfg = Adw.PreferencesGroup(
+            title="热点名称、密码与代理策略",
+            description="修改后点击「保存并应用」；若热点运行中会自动平滑重启生效",
+        )
+
+        self._ssid_entry = Adw.EntryRow(title="热点名称 (SSID)")
+        self._ssid_entry.connect("changed", self._on_form_edited)
+        grp_cfg.add(self._ssid_entry)
+
+        self._psk_entry = Adw.PasswordEntryRow(title="连接密码（至少 8 位）")
+        self._psk_entry.connect("changed", self._on_form_edited)
+        grp_cfg.add(self._psk_entry)
+
+        self._mode_combo = Adw.ComboRow(
+            title="频段与协议模式",
+            model=Gtk.StringList.new(MODE_LABELS),
+        )
+        self._mode_combo.connect("notify::selected", self._on_form_edited)
+        grp_cfg.add(self._mode_combo)
+
+        self._route_combo = Adw.ComboRow(
+            title="网络转发模式",
+            model=Gtk.StringList.new(ROUTE_LABELS),
+        )
+        self._route_combo.connect("notify::selected", self._on_form_edited)
+        grp_cfg.add(self._route_combo)
+
+        self._chan_combo = Adw.ComboRow(
+            title="无线信道",
+            model=Gtk.StringList.new(CHAN_LABELS),
+        )
+        self._chan_combo.connect("notify::selected", self._on_form_edited)
+        grp_cfg.add(self._chan_combo)
+
+        btn_row = Adw.ActionRow(
+            title="应用热点设置",
+            subtitle="密码支持随机生成；Wi-Fi 6 模式对老手机/Switch 兼容性最佳",
+        )
+        gen_btn = Gtk.Button(label="随机密码")
+        gen_btn.set_valign(Gtk.Align.CENTER)
+        gen_btn.connect("clicked", self._on_gen_password)
+
+        self._save_btn = Gtk.Button(label="保存并应用")
+        self._save_btn.add_css_class("suggested-action")
+        self._save_btn.set_valign(Gtk.Align.CENTER)
+        self._save_btn.connect("clicked", self._on_save_apply)
+
+        btn_row.add_suffix(gen_btn)
+        btn_row.add_suffix(self._save_btn)
+        grp_cfg.add(btn_row)
+        page.add(grp_cfg)
+
+        # --- Group 3: Connected Devices ---
+        self._grp_clients = Adw.PreferencesGroup(
+            title="已连接设备",
+            description="每 5 秒自动刷新（显示设备名、IP、MAC、信号、实时网速、累计流量，支持一键踢出）",
+        )
+        self._clients_count_lbl = Gtk.Label(label="0 台在线")
+        self._clients_count_lbl.add_css_class("dim-label")
+        self._grp_clients.set_header_suffix(self._clients_count_lbl)
+        page.add(self._grp_clients)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_child(page)
+        toolbar_view.set_content(scrolled)
+        self._toast_overlay.set_child(toolbar_view)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async(force_form=True)
+        self._timer_id = GLib.timeout_add_seconds(5, self._on_periodic_refresh)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+        return False
+
+    def _show_toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        if busy:
+            self._spinner.start()
+        else:
+            self._spinner.stop()
+        self._switch_row.set_sensitive(not busy)
+        self._save_btn.set_sensitive(not busy)
+
+    def _on_form_edited(self, *_):
+        if not self._syncing_controls:
+            self._form_dirty = True
+
+    def _on_periodic_refresh(self):
+        if not self._busy:
+            self.refresh_async(force_form=False)
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self, force_form: bool = False):
+        def worker():
+            ok, out, err = run_helper(["status", "--no-clients"], use_sudo=True, timeout=8)
+            if not ok or not out:
+                ok, out, err = run_helper(["status", "--no-clients"], use_sudo=False, timeout=8)
+            if not ok or not out:
+                ok, out, err = run_helper(["status"], use_sudo=True, timeout=8)
+            st = {}
+            if ok and out:
+                try:
+                    st = json.loads(out)
+                except ValueError:
+                    pass
+            clients = read_rich_clients() if st.get("running") else []
+            GLib.idle_add(self._apply_state, st, clients, force_form, err if not ok else "")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict, clients: list[dict], force_form: bool, err: str):
+        if err and not st:
+            self._switch_row.set_subtitle(f"读取失败：{err}")
+            return False
+        self._state = st
+        running = bool(st.get("running"))
+        ssid = st.get("ssid") or "TB710FU-WiFi7"
+        psk = st.get("psk") or "tb710fu88"
+        mode = st.get("mode") or "wifi6"
+        actual_mode = st.get("actual_mode") or mode
+        route = st.get("route_mode") or "inherit"
+        if route == "clash":
+            route = "inherit"
+        proxy_active = bool(st.get("proxy_active"))
+        proxy_iface = st.get("proxy_iface") or "TUN"
+        local_http = bool(st.get("local_http_proxy"))
+
+        self._syncing_controls = True
+        try:
+            if self._switch_row.get_active() != running:
+                self._switch_row.set_active(running)
+            if running:
+                ch = st.get("channel") or 0
+                freq = st.get("freq_mhz") or 0
+                w = st.get("width_mhz") or 80
+                mode_tag = {"wifi7": "Wi-Fi 7", "wifi6": "Wi-Fi 6", "2g": "2.4G"}.get(actual_mode, actual_mode)
+                if st.get("concurrent_dual_ch"):
+                    sub = f"运行中 · {mode_tag} CH{ch} ({freq} MHz / {w}MHz) · 双信道并发 (上游 CH{st.get('sta_channel')})"
+                else:
+                    sub = f"运行中 · {mode_tag} CH{ch} ({freq} MHz / {w}MHz)"
+            else:
+                if st.get("ath12k_patch_state") == "pending_reboot":
+                    sub = "防卡死内核补丁已部署 · 请重启一次后再开启并发热点"
+                elif st.get("stale_ap"):
+                    sub = "检测到残留虚拟接口 ap0 · 点击开关或执行 sudo tb-wifi-ap stop 清理"
+                elif st.get("sta_connected"):
+                    sub = f"已关闭 · 当前上游 Wi-Fi: {st.get('sta_ssid')} (CH{st.get('sta_channel')})，开启后自动避让信道"
+                else:
+                    sub = "已关闭 · 点击右侧开关一键开启热点"
+            self._switch_row.set_subtitle(sub)
+
+            if route == "direct":
+                self._proxy_row.set_subtitle("已设置为强制直连：热点设备绕过本机代理直接走 Wi-Fi 出口")
+                self._proxy_badge.set_label("强制直连")
+            elif proxy_active:
+                self._proxy_row.set_subtitle(f"自动继承本机 {proxy_iface} TUN：接入设备无需配代理，自动跟随规则/节点与 Tailscale")
+                self._proxy_badge.set_label(f"{proxy_iface} 接管中")
+            elif local_http:
+                self._proxy_row.set_subtitle("当前仅开启本地 HTTP 代理（未开 TUN）：热点暂走直连，开启本机 TUN 代理即可自动接管")
+                self._proxy_badge.set_label("待开 TUN")
+            else:
+                self._proxy_row.set_subtitle("自动继承模式：当前本机直连；稍后开启本机 TUN 代理将自动无感接管")
+                self._proxy_badge.set_label("本机直连")
+
+            self._qr_ssid_lbl.set_label(f"热点名称：{ssid}")
+            self._qr_psk_lbl.set_label(f"连接密码：{psk}")
+            self._qr_widget.set_text(wifi_qr_payload(ssid, psk))
+
+            if force_form or not self._form_dirty:
+                if self._ssid_entry.get_text() != ssid:
+                    self._ssid_entry.set_text(ssid)
+                if self._psk_entry.get_text() != psk:
+                    self._psk_entry.set_text(psk)
+                if mode in MODE_KEYS:
+                    self._mode_combo.set_selected(MODE_KEYS.index(mode))
+                if route in ROUTE_KEYS:
+                    self._route_combo.set_selected(ROUTE_KEYS.index(route))
+                ch_cfg = str(st.get("configured_channel") or "auto")
+                if ch_cfg in CHAN_KEYS:
+                    self._chan_combo.set_selected(CHAN_KEYS.index(ch_cfg))
+                else:
+                    self._chan_combo.set_selected(0)
+                self._form_dirty = False
+        finally:
+            self._syncing_controls = False
+
+        self._render_clients(running, clients)
+        return False
+
+    def _render_clients(self, running: bool, clients: list[dict]):
+        for row in self._client_rows:
+            self._grp_clients.remove(row)
+        self._client_rows.clear()
+
+        self._clients_count_lbl.set_label(f"{len(clients)} 台在线" if running else "热点未开启")
+
+        if not running:
+            self._prev_traffic.clear()
+            self._clients_count_lbl.set_label("热点未开启")
+            row = Adw.ActionRow(
+                title="热点未开启",
+                subtitle="打开上方「开启并发热点」开关后，接入的手机或电脑将实时显示在这里",
+            )
+            self._grp_clients.add(row)
+            self._client_rows.append(row)
+            return
+
+        if not clients:
+            self._prev_traffic.clear()
+            self._clients_count_lbl.set_label("0 台在线")
+            row = Adw.ActionRow(
+                title="暂无已连接设备",
+                subtitle="可使用手机扫描上方二维码，或搜索热点名称连接",
+            )
+            self._grp_clients.add(row)
+            self._client_rows.append(row)
+            return
+
+        now_ts = time.monotonic()
+        total_dl_bps = 0.0
+        total_ul_bps = 0.0
+        seen_macs = set()
+
+        for c in clients:
+            mac = c["mac"]
+            seen_macs.add(mac)
+            dl_bps = 0.0
+            ul_bps = 0.0
+            prev = self._prev_traffic.get(mac)
+            if prev is not None:
+                dt = max(0.2, now_ts - prev[0])
+                # AP tx_bytes = client download; AP rx_bytes = client upload
+                if c["tx_bytes"] >= prev[1]:
+                    dl_bps = (c["tx_bytes"] - prev[1]) / dt
+                if c["rx_bytes"] >= prev[2]:
+                    ul_bps = (c["rx_bytes"] - prev[2]) / dt
+            self._prev_traffic[mac] = (now_ts, c["tx_bytes"], c["rx_bytes"])
+            total_dl_bps += dl_bps
+            total_ul_bps += ul_bps
+
+            name = c["host"] or "已连接设备"
+            ip = c["ip"] or "等待分配 IP"
+            sig = c["signal_dbm"]
+            sig_str = f"{sig} dBm" if sig is not None else "--"
+            spd_str = f"↓{fmt_speed(dl_bps)} / ↑{fmt_speed(ul_bps)}"
+            traf_str = f"累计 ↓{fmt_bytes(c['tx_bytes'])} / ↑{fmt_bytes(c['rx_bytes'])}"
+            up_str = fmt_duration(c["connected_sec"]) if c["connected_sec"] else "刚刚接入"
+
+            row = Adw.ActionRow(
+                title=f"{name}  ({ip})",
+                subtitle=f"MAC {mac} · 信号 {sig_str} · 实时 {spd_str} · {traf_str} · 在线 {up_str}",
+            )
+            if sig is None:
+                icon = "network-wireless-signal-none-symbolic"
+            elif sig >= -55:
+                icon = "network-wireless-signal-excellent-symbolic"
+            elif sig >= -68:
+                icon = "network-wireless-signal-good-symbolic"
+            elif sig >= -78:
+                icon = "network-wireless-signal-ok-symbolic"
+            else:
+                icon = "network-wireless-signal-weak-symbolic"
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon))
+
+            copy_ip_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+            copy_ip_btn.set_valign(Gtk.Align.CENTER)
+            copy_ip_btn.set_tooltip_text("复制设备 IP 与 MAC")
+            info_text = f"{name} {ip} {mac}"
+            copy_ip_btn.connect("clicked", lambda _b, t=info_text: self._copy_text(t, f"已复制 {t}"))
+            row.add_suffix(copy_ip_btn)
+
+            kick_btn = Gtk.Button(label="踢出")
+            kick_btn.add_css_class("destructive-action")
+            kick_btn.set_valign(Gtk.Align.CENTER)
+            kick_btn.set_tooltip_text(f"立即断开 {name} ({mac})")
+            kick_btn.connect("clicked", lambda _b, m=mac, nm=name: self._on_kick_client(m, nm))
+            row.add_suffix(kick_btn)
+
+            self._grp_clients.add(row)
+            self._client_rows.append(row)
+
+        for stale in list(self._prev_traffic.keys()):
+            if stale not in seen_macs:
+                del self._prev_traffic[stale]
+        self._clients_count_lbl.set_label(
+            f"{len(clients)} 台在线 · 总计 ↓{fmt_speed(total_dl_bps)} / ↑{fmt_speed(total_ul_bps)}"
+        )
+
+    def _on_kick_client(self, mac: str, name: str):
+        if self._busy:
+            return
+        self._set_busy(True)
+
+        def worker():
+            ok, _out, err = run_helper(["kick", mac], use_sudo=True, timeout=10)
+            GLib.idle_add(self._on_action_done, ok, err, f"已断开设备：{name} ({mac})", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _copy_text(self, text: str, toast_msg: str):
+        disp = Gdk.Display.get_default()
+        if disp:
+            disp.get_clipboard().set(text)
+            self._show_toast(toast_msg)
+
+    def _on_copy_creds(self, *_):
+        ssid = self._state.get("ssid") or self._ssid_entry.get_text().strip()
+        psk = self._state.get("psk") or self._psk_entry.get_text()
+        self._copy_text(f"Wi-Fi: {ssid}\n密码: {psk}", "已复制热点名称与密码")
+
+    def _on_gen_password(self, *_):
+        alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+        pw = "".join(secrets.choice(alphabet) for _ in range(10))
+        self._psk_entry.set_text(pw)
+        self._form_dirty = True
+        self._show_toast(f"已生成新密码：{pw}（点击「保存并应用」生效）")
+
+    def _on_switch_toggled(self, switch_row, _pspec):
+        if self._syncing_controls or self._busy:
+            return
+        want_on = switch_row.get_active()
+        self._set_busy(True)
+
+        def worker():
+            if want_on:
+                ok, out, err = run_helper(["start"], use_sudo=True, timeout=25)
+            else:
+                ok, out, err = run_helper(["stop"], use_sudo=True, timeout=15)
+            GLib.idle_add(self._on_action_done, ok, err, "并发热点已开启" if want_on else "并发热点已关闭", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_save_apply(self, *_):
+        ssid = self._ssid_entry.get_text().strip()
+        psk = self._psk_entry.get_text()
+        if not ssid or len(ssid.encode("utf-8")) > 32:
+            self._show_toast("热点名称需为 1~32 字节")
+            return
+        if len(psk) < 8 or len(psk) > 63:
+            self._show_toast("Wi-Fi 密码长度需为 8~63 位")
+            return
+        mode = MODE_KEYS[self._mode_combo.get_selected()]
+        route = ROUTE_KEYS[self._route_combo.get_selected()]
+        channel = CHAN_KEYS[self._chan_combo.get_selected()]
+        if channel in ("1", "6", "11"):
+            mode = "2g"
+        running = bool(self._state.get("running"))
+
+        self._set_busy(True)
+
+        def worker():
+            subcmd = "start" if running else "config"
+            ok, _out, err = run_helper(
+                [subcmd, "--ssid", ssid, "--psk", psk, "--mode", mode, "--route", route, "--channel", channel],
+                use_sudo=True,
+                timeout=25,
+            )
+            msg = "已保存并重启热点生效" if running else "热点配置已保存（下次开启生效）"
+            GLib.idle_add(self._on_action_done, ok, err, msg, True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_action_done(self, ok: bool, err: str, ok_msg: str, reset_dirty: bool):
+        self._set_busy(False)
+        if ok:
+            if reset_dirty:
+                self._form_dirty = False
+            self._show_toast(ok_msg)
+        else:
+            self._show_toast(f"操作失败：{err or '请检查权限或无线状态'}")
+        self.refresh_async(force_form=reset_dirty)
+        return False
+
+    def _on_scan_channels(self, *_):
+        if self._busy:
+            return
+        self._set_busy(True)
+        self._scan_btn.set_sensitive(False)
+        self._show_toast("正在扫描周边 2.4G / 5G Wi-Fi 信道拥堵情况…")
+
+        def worker():
+            res = analyze_wifi_channels(self._state)
+            GLib.idle_add(self._show_channel_report, res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_channel_report(self, res: dict):
+        self._set_busy(False)
+        self._scan_btn.set_sensitive(True)
+        dlg = Adw.AlertDialog(
+            heading="Wi-Fi 7 周边信道拥堵分析与推荐",
+            body=res["report"],
+        )
+        dlg.add_response("close", "关闭")
+        rec_ch = res.get("rec_5g")
+        if rec_ch and str(rec_ch) in CHAN_KEYS:
+            dlg.add_response("apply_5g", f"应用推荐 5G (CH {rec_ch})")
+            dlg.set_response_appearance("apply_5g", Adw.ResponseAppearance.SUGGESTED)
+        dlg.add_response("apply_auto", "切回智能自动 (auto)")
+        dlg.set_default_response("close")
+
+        def on_resp(_d, resp):
+            if resp == "apply_5g" and str(rec_ch) in CHAN_KEYS:
+                self._chan_combo.set_selected(CHAN_KEYS.index(str(rec_ch)))
+                self._form_dirty = True
+                self._show_toast(f"已选中 5G CH {rec_ch}，点击「保存并应用」生效")
+            elif resp == "apply_auto":
+                self._chan_combo.set_selected(0)
+                self._form_dirty = True
+                self._show_toast("已选中智能自动信道 (auto)，点击「保存并应用」生效")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+        return False
+
+
+def analyze_wifi_channels(state: dict) -> dict:
+    """Scan nearby Wi-Fi APs via NetworkManager and recommend cleanest full-power TB710FU AP channels."""
+    p = subprocess.run(
+        ["nmcli", "-t", "-f", "CHAN,FREQ,SIGNAL,SSID", "dev", "wifi", "list", "--rescan", "yes"],
+        text=True, capture_output=True, timeout=15,
+    )
+    if p.returncode != 0 or not p.stdout.strip():
+        p = subprocess.run(
+            ["nmcli", "-t", "-f", "CHAN,FREQ,SIGNAL,SSID", "dev", "wifi", "list", "--rescan", "no"],
+            text=True, capture_output=True, timeout=6,
+        )
+    entries = []
+    for raw in (p.stdout or "").splitlines():
+        parts = raw.split(":", 3)
+        if len(parts) < 3:
+            continue
+        try:
+            ch = int(parts[0].strip())
+            sig = int(parts[2].strip())
+        except ValueError:
+            continue
+        entries.append((ch, sig, parts[3].strip() if len(parts) > 3 else ""))
+
+    sta_ch = int(state.get("sta_channel") or 0)
+    sta_ssid = state.get("sta_ssid") or ""
+
+    # 5 GHz UNII-1 (CH 36/40/44/48): TB710FU full-power 17-18 dBm golden band
+    scores_5g = {}
+    counts_5g = {}
+    for cand in (36, 40, 44, 48):
+        aps = [s for c, s, _ in entries if c == cand]
+        counts_5g[cand] = len(aps)
+        scores_5g[cand] = sum(max(10, s) for s in aps)
+
+    # 2.4 GHz non-overlapping (CH 1/6/11) with adjacent channel overlap penalty
+    scores_2g = {}
+    counts_2g = {}
+    for cand in (1, 6, 11):
+        exact = [s for c, s, _ in entries if c == cand]
+        overlap = sum(
+            max(10, s) * (1.0 - 0.2 * abs(c - cand))
+            for c, s, _ in entries
+            if 1 <= c <= 13 and abs(c - cand) <= 3
+        )
+        counts_2g[cand] = len(exact)
+        scores_2g[cand] = int(round(overlap))
+
+    best_5g = min((36, 40, 44, 48), key=lambda c: (scores_5g[c], counts_5g[c], c))
+    best_2g = min((1, 6, 11), key=lambda c: (scores_2g[c], counts_2g[c], c))
+
+    lines = [f"共扫描到周边 {len(entries)} 个 Wi-Fi 信标"]
+    if sta_ch:
+        lines.append(f"当前上游 Wi-Fi：{sta_ssid} (CH {sta_ch})")
+    lines.append("")
+    lines.append("【5 GHz UNII-1 满功率频段 (17~18 dBm，强烈推荐)】")
+    for c in (36, 40, 44, 48):
+        tag = "  ← 当前上游同频(零切换)" if c == sta_ch else ("  ★ 最空闲" if c == best_5g else "")
+        lines.append(f"  CH {c}: {counts_5g[c]:2d} 个信标 · 拥堵分 {scores_5g[c]:4d}{tag}")
+    lines.append("")
+    lines.append("【2.4 GHz DBS 独立双射频超稳频段 (16~17 dBm)】")
+    for c in (1, 6, 11):
+        tag = "  ★ 最空闲" if c == best_2g else ""
+        lines.append(f"  CH {c:2d}: {counts_2g[c]:2d} 个同频 · 综合干扰分 {scores_2g[c]:4d}{tag}")
+    lines.append("")
+    if 36 <= sta_ch <= 48:
+        lines.append(f"💡 建议：保持「自动 (auto)」或 CH {sta_ch}（与上游同频 0ms 零切换），空闲备选 CH {best_5g}。")
+        rec = sta_ch
+    else:
+        lines.append(f"💡 建议：5 GHz 优先选用 CH {best_5g}（或「自动」默认选 CH 36 满功率）；2.4G 超稳模式选 CH {best_2g}。")
+        rec = best_5g
+    lines.append("⚠️ 注：本机 WCN7850 在 CH 149 (UNII-3) AP 发射功率会降为 5 dBm，已自动避开。")
+    return {"report": "\n".join(lines), "rec_5g": rec, "rec_2g": best_2g}
+
+
+class WifiApApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.WifiApManager", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = WifiApWindow(self)
+        win.present()
+
+
+def main():
+    app = WifiApApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

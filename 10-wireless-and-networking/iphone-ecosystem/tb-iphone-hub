@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""TB710FU iPhone Interop Center (GTK4 + Libadwaita).
+
+Unites all 6 wireless & wired iPhone <-> TB710FU Ubuntu bridges in one native GNOME 50 app:
+1. Zero-App AirDrop Web Portal + Bidirectional Clipboard + iOS Shortcuts API (with QR code)
+2. AirPlay 2 Wireless Screen Mirroring & Audio Receiver (UxPlay -> 3.2K + 4-Speaker)
+3. Bluetooth Quad-Speaker Receiver Mode (AAC -> 4-Speaker EQ)
+4. Native iPhone Files App High-Speed SMB3 Share (ksmbd.ko)
+5. GSConnect / KDE Connect iOS App Integration (Notifications, Trackpad, Media, File Push)
+6. Wired USB-C iPhone Bridge (Trust Pair, ifuse Photos/Files Mount, USB Tethering, 8860mAh Reverse Charge)
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+HOST_MDNS = f"{socket.gethostname()}.local"
+CURRENT_USER = os.environ.get("USER") or Path.home().name
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HOME = Path.home()
+DROP_BIN = str(HOME / ".local/bin/tb-iphone-drop")
+USB_IPHONE_BIN = str(HOME / ".local/bin/tb-iphone-usb")
+AIRPLAY_BIN = str(HOME / ".local/bin/tb-airplay")
+BT_SPK_BIN = str(HOME / ".local/bin/tb-bt-speaker")
+LAN_SHARE_BIN = "/usr/local/sbin/tb-lan-share"
+USB_NET_BIN = "/usr/local/sbin/tb-usb-net.sh"
+USB_PD_BIN = "/usr/local/sbin/tb-usb-pd"
+GSCONNECT_UUID = "gsconnect@andyholmes.github.io"
+
+# Reuse OpenCV-verified ISO 18004 QR encoder from tb-wifi-ap-gui
+try:
+    _ap_loader = importlib.machinery.SourceFileLoader("tb_ap_qr", str(HOME / ".local/bin/tb-wifi-ap-gui"))
+    _ap_spec = importlib.util.spec_from_loader("tb_ap_qr", _ap_loader)
+    _ap_mod = importlib.util.module_from_spec(_ap_spec)
+    _ap_loader.exec_module(_ap_mod)
+    encode_qr_matrix = _ap_mod.encode_qr_matrix
+except Exception:
+    encode_qr_matrix = lambda _text: None
+
+
+def run(cmd: list[str], timeout: int = 8) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+class QrDrawingArea(Gtk.DrawingArea):
+    def __init__(self, size_px: int = 168):
+        super().__init__()
+        self._mat = None
+        self.set_content_width(size_px)
+        self.set_content_height(size_px)
+        self.set_draw_func(self._draw)
+
+    def set_text(self, text: str):
+        self._mat = encode_qr_matrix(text) if text else None
+        self.queue_draw()
+
+    def _draw(self, _a, cr, w, h):
+        cr.set_source_rgb(1.0, 1.0, 1.0)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        if not self._mat:
+            return
+        n = len(self._mat)
+        q = 3
+        tot = n + q * 2
+        cell = min(w, h) / tot
+        ox = (w - cell * tot) / 2.0
+        oy = (h - cell * tot) / 2.0
+        cr.set_source_rgb(0.07, 0.07, 0.09)
+        for r in range(n):
+            row = self._mat[r]
+            for c in range(n):
+                if row[c]:
+                    cr.rectangle(ox + (c + q) * cell, oy + (r + q) * cell, cell + 0.35, cell + 0.35)
+        cr.fill()
+
+
+def collect_state() -> dict:
+    st: dict = {}
+    ok, out, _ = run([DROP_BIN, "status"], timeout=4)
+    st["drop"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([AIRPLAY_BIN, "status"], timeout=3)
+    st["airplay"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([BT_SPK_BIN, "status"], timeout=3)
+    st["bt_spk"] = json.loads(out) if (ok and out) else {}
+
+    if Path(LAN_SHARE_BIN).is_file():
+        ok, out, _ = run(["sudo", "-n", LAN_SHARE_BIN, "status"], timeout=3)
+        if not (ok and out):
+            ok, out, _ = run([LAN_SHARE_BIN, "status"], timeout=3)
+        st["smb"] = json.loads(out) if (ok and out) else {}
+    else:
+        st["smb"] = {"running": False, "installed": False}
+
+    ok, out, _ = run(["gnome-extensions", "info", GSCONNECT_UUID], timeout=3)
+    st["gsconnect"] = {
+        "installed": ok and ("Name: GSConnect" in out),
+        "enabled": "Enabled: Yes" in out,
+        "active": "State: ACTIVE" in out,
+    }
+
+    ok, out, _ = run([USB_IPHONE_BIN, "status"], timeout=5)
+    st["usb"] = json.loads(out) if (ok and out) else {}
+
+    ok, out, _ = run([USB_PD_BIN, "status"], timeout=3)
+    st["pd"] = json.loads(out) if (ok and out) else {}
+    return st
+
+
+class IphoneHubWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="iPhone 互联中心")
+        self.set_default_size(670, 820)
+        self._syncing = False
+        self._busy = False
+        self._state: dict = {}
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref.set_tooltip_text("刷新 iPhone 互联状态")
+        ref.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref)
+
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: Zero-App AirDrop + Bidirectional Clipboard + Shortcuts ---
+        g_drop = Adw.PreferencesGroup(
+            title="隔空快传与双向剪贴板（iPhone 零安装 App）",
+            description="打开后 iPhone 相机扫码直达 Safari：无损互传照片/视频/文件、双向剪贴板、推送网址，并支持 iOS 快捷指令轻点背面接力",
+        )
+        self._drop_sw = Adw.SwitchRow(title="开启隔空快传与剪贴板服务", subtitle="读取中…")
+        self._drop_sw.connect("notify::active", self._on_drop_toggled)
+        g_drop.add(self._drop_sw)
+
+        self._qr_exp = Adw.ExpanderRow(
+            title="iPhone 扫码直连与快捷指令接力",
+            subtitle="开启上方服务后，用 iPhone 相机扫描二维码即可直接互传",
+        )
+        self._qr_exp.set_expanded(True)
+
+        qr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        qr_box.set_margin_top(12)
+        qr_box.set_margin_bottom(12)
+        qr_box.set_margin_start(16)
+        qr_box.set_margin_end(16)
+
+        self._qr = QrDrawingArea(164)
+        fr = Gtk.Frame()
+        fr.set_child(self._qr)
+        qr_box.append(fr)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        col.set_valign(Gtk.Align.CENTER)
+        col.set_hexpand(True)
+
+        self._drop_url_lbl = Gtk.Label(xalign=0, label="访问地址：服务未开启")
+        self._drop_url_lbl.set_wrap(True)
+        self._drop_url_lbl.set_selectable(True)
+        self._drop_mdns_lbl = Gtk.Label(xalign=0, label="mDNS 固定域名：--")
+        self._drop_mdns_lbl.add_css_class("dim-label")
+        self._drop_mdns_lbl.set_wrap(True)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        open_dir_btn = Gtk.Button(label="打开接收文件夹")
+        open_dir_btn.connect("clicked", self._on_open_recv_dir)
+        guide_btn = Gtk.Button(label="iOS 快捷指令向导")
+        guide_btn.connect("clicked", self._on_show_shortcuts_guide)
+        copy_url_btn = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        copy_url_btn.set_tooltip_text("复制快传链接")
+        copy_url_btn.connect("clicked", self._on_copy_drop_url)
+        btn_row.append(open_dir_btn)
+        btn_row.append(guide_btn)
+        btn_row.append(copy_url_btn)
+
+        col.append(self._drop_url_lbl)
+        col.append(self._drop_mdns_lbl)
+        col.append(btn_row)
+        qr_box.append(col)
+
+        lrow = Gtk.ListBoxRow()
+        lrow.set_activatable(False)
+        lrow.set_selectable(False)
+        lrow.set_child(qr_box)
+        self._qr_exp.add_row(lrow)
+        g_drop.add(self._qr_exp)
+        page.add(g_drop)
+
+        # --- Group 2: Wireless Screen, Audio & Native Files App ---
+        g_wl = Adw.PreferencesGroup(
+            title="无线投屏、音频与原生「文件」App 互通",
+            description="无需第三方 App，直接对接 iPhone 原生屏幕镜像、蓝牙音频与「文件」SMB3",
+        )
+        self._air_sw = Adw.SwitchRow(title="AirPlay 2 屏幕镜像接收 (TB710FU-3.2K)", subtitle="读取中…")
+        self._air_sw.connect("notify::active", self._on_airplay_toggled)
+        g_wl.add(self._air_sw)
+
+        self._bt_sw = Adw.SwitchRow(title="蓝牙四扬声器音箱模式 (AAC)", subtitle="读取中…")
+        self._bt_sw.connect("notify::active", self._on_bt_toggled)
+        g_wl.add(self._bt_sw)
+
+        self._smb_sw = Adw.SwitchRow(title="iPhone「文件」App 高速 SMB3 共享", subtitle="读取中…")
+        self._smb_sw.connect("notify::active", self._on_smb_toggled)
+        self._smb_copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
+        self._smb_copy.set_valign(Gtk.Align.CENTER)
+        self._smb_copy.set_tooltip_text("复制 SMB 地址与密码")
+        self._smb_copy.connect("clicked", self._on_copy_smb)
+        self._smb_copy.set_visible(False)
+        self._smb_sw.add_suffix(self._smb_copy)
+        g_wl.add(self._smb_sw)
+
+        self._gsc_sw = Adw.SwitchRow(
+            title="GSConnect (搭配 iPhone「KDE Connect」App)",
+            subtitle="开启后支持双向剪贴板、文件互传、iPhone 当平板无线触控板/媒体遥控与找手机",
+        )
+        self._gsc_sw.connect("notify::active", self._on_gsconnect_toggled)
+        g_wl.add(self._gsc_sw)
+        page.add(g_wl)
+
+        # --- Group 3: Wired USB-C iPhone Bridge ---
+        g_usb = Adw.PreferencesGroup(
+            title="USB-C 有线直连 iPhone（高速相册挂载 / 热点 / 充电）",
+            description="使用 USB-C 线连接 iPhone 后，自动识别设备型号、iOS 版本与电量",
+        )
+        self._usb_info = Adw.ActionRow(title="USB-C 设备状态", subtitle="未检测到已连接的 iPhone")
+        self._pair_btn = Gtk.Button(label="信任配对")
+        self._pair_btn.set_valign(Gtk.Align.CENTER)
+        self._pair_btn.connect("clicked", lambda *_: self._run_usb_cmd("pair", "信任配对成功"))
+        self._mount_btn = Gtk.Button(label="挂载相册/文件")
+        self._mount_btn.add_css_class("suggested-action")
+        self._mount_btn.set_valign(Gtk.Align.CENTER)
+        self._mount_btn.connect("clicked", self._on_toggle_mount)
+        self._usb_info.add_suffix(self._pair_btn)
+        self._usb_info.add_suffix(self._mount_btn)
+        g_usb.add(self._usb_info)
+
+        tether_row = Adw.ActionRow(
+            title="有线共享 iPhone 个人热点 (ipheth)",
+            subtitle="将平板 USB 切换为主机网卡模式并自动连接 iPhone USB 个人热点",
+        )
+        tether_btn = Gtk.Button(label="开启有线取网")
+        tether_btn.set_valign(Gtk.Align.CENTER)
+        tether_btn.connect("clicked", self._on_usb_tether)
+        tether_row.add_suffix(tether_btn)
+        g_usb.add(tether_row)
+
+        self._rev_sw = Adw.SwitchRow(
+            title="用平板给 iPhone 反向供电 (8860mAh 充电宝)",
+            subtitle="USB-C 有线连接时紧急为 iPhone 充电",
+        )
+        self._rev_sw.connect("notify::active", self._on_reverse_toggled)
+        g_usb.add(self._rev_sw)
+        page.add(g_usb)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+        self._timer = GLib.timeout_add_seconds(3, self._on_tick)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        return False
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._spinner.start() if busy else self._spinner.stop()
+
+    def _on_tick(self):
+        if not self._busy:
+            self.refresh_async()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self):
+        def worker():
+            st = collect_state()
+            GLib.idle_add(self._apply_state, st)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict):
+        self._state = st
+        self._syncing = True
+        try:
+            # 1. AirDrop web bridge
+            dr = st.get("drop", {})
+            d_on = bool(dr.get("running"))
+            if self._drop_sw.get_active() != d_on:
+                self._drop_sw.set_active(d_on)
+            url = dr.get("url", "")
+            mdns = dr.get("mdns_url", "")
+            if d_on:
+                self._drop_sw.set_subtitle(f"运行中（端口 {dr.get('port')}）· iPhone 扫下方二维码即用")
+                self._drop_url_lbl.set_label(f"扫码 / Safari 地址：{url}")
+                self._drop_mdns_lbl.set_label(f"Bonjour 固定域名：{mdns}")
+                self._qr.set_text(url)
+            else:
+                self._drop_sw.set_subtitle("已关闭（平时零占用）· 开启后生成局域网二维码")
+                self._drop_url_lbl.set_label("打开上方开关后自动生成专属二维码与局域网链接")
+                self._drop_mdns_lbl.set_label(f"接收目录：{dr.get('recv_dir', str(HOME / '下载/iPhone互传'))}")
+                self._qr.set_text(url or "")
+
+            # 2. AirPlay, BT Speaker, SMB, GSConnect
+            air = st.get("airplay", {})
+            a_on = bool(air.get("running"))
+            if self._air_sw.get_active() != a_on:
+                self._air_sw.set_active(a_on)
+            self._air_sw.set_subtitle(
+                f"正在等待 iPhone 投屏：「{air.get('name', 'TB710FU-3.2K')}」" if a_on
+                else "已关闭 · 开启后在 iPhone 控制中心「屏幕镜像」选择 TB710FU-3.2K"
+            )
+
+            bt = st.get("bt_spk", {})
+            b_on = bool(bt.get("active"))
+            if self._bt_sw.get_active() != b_on:
+                self._bt_sw.set_active(b_on)
+            self._bt_sw.set_subtitle(
+                "已开启广播（5 分钟）：在 iPhone 蓝牙连接「TB710FU 四扬声器音箱」" if b_on
+                else "已关闭 · 开启后用平板四扬声器当 iPhone 蓝牙音箱"
+            )
+
+            smb = st.get("smb", {})
+            s_on = bool(smb.get("running"))
+            if self._smb_sw.get_active() != s_on:
+                self._smb_sw.set_active(s_on)
+            self._smb_copy.set_visible(s_on)
+            self._smb_sw.set_subtitle(
+                f"共享中 · {smb.get('smb_url')}（账号 {smb.get('user')} / 密码 {smb.get('password')}）" if s_on
+                else f"已关闭 · 在 iPhone「文件」App → 连接服务器 → 输入 smb://{HOST_MDNS}/TB710FU"
+            )
+
+            gsc = st.get("gsconnect", {})
+            g_on = bool(gsc.get("enabled") or gsc.get("active"))
+            if self._gsc_sw.get_active() != g_on:
+                self._gsc_sw.set_active(g_on)
+            self._gsc_sw.set_subtitle(
+                "已启用 · 在 iPhone App Store 安装免费「KDE Connect」同局域网配对即可" if g_on
+                else "已关闭 · 开启后可搭配 iPhone「KDE Connect」实现通知、触控板与文件互传"
+            )
+
+            # 3. USB-C Wired iPhone
+            usb = st.get("usb", {})
+            devs = usb.get("devices") or []
+            mounted = bool(usb.get("mounted"))
+            if not usb.get("installed"):
+                self._usb_info.set_subtitle("未安装 ifuse / libimobiledevice（运行 Wave 7 部署脚本即可启用 USB 有线直连）")
+                self._pair_btn.set_sensitive(False)
+                self._mount_btn.set_sensitive(False)
+            elif devs:
+                d0 = devs[0]
+                bat = f" · 电量 {d0['battery']}%" if d0.get("battery", -1) >= 0 else ""
+                ios = f"iOS {d0['ios']}" if d0.get("ios") else "未解锁/待信任"
+                p_txt = "已信任" if d0.get("paired") else "待信任配对"
+                m_txt = f" · 已挂载至 {usb.get('mount_dir')}" if mounted else ""
+                self._usb_info.set_subtitle(f"已连接：{d0.get('name')} ({ios}{bat} · {p_txt}{m_txt})")
+                self._pair_btn.set_sensitive(True)
+                self._mount_btn.set_sensitive(True)
+                self._mount_btn.set_label("卸载目录" if mounted else "挂载相册/文件")
+            elif usb.get("apple_usb_present"):
+                self._usb_info.set_subtitle("检测到 Apple USB 设备，请在 iPhone 屏幕解锁并点击「信任」")
+                self._pair_btn.set_sensitive(True)
+                self._mount_btn.set_sensitive(False)
+            else:
+                self._usb_info.set_subtitle("未检测到 USB-C 连接的 iPhone（插入数据线后自动识别）")
+                self._pair_btn.set_sensitive(False)
+                self._mount_btn.set_sensitive(mounted)
+                self._mount_btn.set_label("卸载目录" if mounted else "挂载相册/文件")
+
+            pd = st.get("pd", {})
+            is_src = pd.get("power_role") == "source"
+            if self._rev_sw.get_active() != is_src:
+                self._rev_sw.set_active(is_src)
+        finally:
+            self._syncing = False
+        return False
+
+    def _run_bg(self, cmd: list[str], ok_msg: str, timeout: int = 12):
+        self._set_busy(True)
+        def worker():
+            ok, _o, err = run(cmd, timeout=timeout)
+            GLib.idle_add(self._done, ok, err, ok_msg)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _done(self, ok: bool, err: str, ok_msg: str):
+        self._set_busy(False)
+        self._toast(ok_msg if ok else f"操作失败：{err or '请检查设备连接或权限'}")
+        self.refresh_async()
+        return False
+
+    def _copy(self, txt: str, msg: str):
+        disp = Gdk.Display.get_default()
+        if disp and txt:
+            disp.get_clipboard().set(txt)
+            self._toast(msg)
+
+    def _on_drop_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg([DROP_BIN, cmd], "隔空快传服务已开启，请用 iPhone 扫码" if cmd == "on" else "已关闭隔空快传服务")
+
+    def _on_airplay_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg([AIRPLAY_BIN, cmd], "AirPlay 2 投屏接收已开启" if cmd == "on" else "已关闭 AirPlay 2 投屏接收")
+
+    def _on_bt_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg([BT_SPK_BIN, cmd], "蓝牙四扬声器音箱已开启" if cmd == "on" else "已关闭蓝牙音箱模式")
+
+    def _on_smb_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "on" if row.get_active() else "off"
+        self._run_bg(["sudo", "-n", LAN_SHARE_BIN, cmd], "SMB3 共享已开启" if cmd == "on" else "已关闭 SMB3 共享")
+
+    def _on_gsconnect_toggled(self, row, _):
+        if self._syncing:
+            return
+        cmd = "enable" if row.get_active() else "disable"
+        self._run_bg(["gnome-extensions", cmd, GSCONNECT_UUID], "GSConnect 已启用（可在右上角快捷面板查看设备）" if cmd == "enable" else "已关闭 GSConnect")
+
+    def _on_open_recv_dir(self, *_):
+        d = Path(self._state.get("drop", {}).get("recv_dir") or (HOME / "下载/iPhone互传"))
+        d.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _on_copy_drop_url(self, *_):
+        u = self._state.get("drop", {}).get("url", "")
+        self._copy(u, "已复制快传链接")
+
+    def _on_copy_smb(self, *_):
+        smb = self._state.get("smb", {})
+        txt = f"地址: {smb.get('smb_url', '')} (或 smb://{HOST_MDNS}/{smb.get('share_name', 'TB710FU')})\n账号: {smb.get('user', CURRENT_USER)}\n密码: {smb.get('password', '')}"
+        self._copy(txt, "已复制 SMB3 地址与密码")
+
+    def _on_show_shortcuts_guide(self, *_):
+        dr = self._state.get("drop", {})
+        tok = dr.get("token", "<TOKEN>")
+        port = dr.get("port", 8765)
+        body = (
+            "在 iPhone「快捷指令」App 中只需 2 步即可实现「轻点背面两下」同步剪贴板：\n\n"
+            "【快捷指令 1：推送 iPhone 剪贴板 → 平板】\n"
+            "1. 获取剪贴板\n"
+            f"2. 获取 URL 内容：http://{HOST_MDNS}:{port}/api/clip?t={tok}\n"
+            "   方式选 POST，请求体选「文件」并填入「剪贴板」\n\n"
+            "【快捷指令 2：读取平板剪贴板 → iPhone】\n"
+            f"1. 获取 URL 内容 (GET)：http://{HOST_MDNS}:{port}/api/clip?t={tok}\n"
+            "2. 拷贝「URL 的内容」到剪贴板\n\n"
+            "提示：可在 iPhone 设置 → 辅助功能 → 触控 → 轻点背面 绑定该快捷指令；"
+            f"出门在外把 {HOST_MDNS} 换成平板的 Tailscale IP 也能远程接力！"
+        )
+        dlg = Adw.AlertDialog(heading="iPhone 快捷指令无缝接力向导", body=body)
+        dlg.add_response("copy", "复制 API 地址")
+        dlg.add_response("ok", "关闭")
+        dlg.set_default_response("ok")
+        dlg.connect("response", lambda _d, resp: self._copy(f"http://{HOST_MDNS}:{port}/api/clip?t={tok}", "已复制快捷指令 API 地址") if resp == "copy" else None)
+        dlg.present(self)
+
+    def _run_usb_cmd(self, sub: str, ok_msg: str):
+        self._run_bg([USB_IPHONE_BIN, sub], ok_msg, timeout=15)
+
+    def _on_toggle_mount(self, *_):
+        mounted = bool(self._state.get("usb", {}).get("mounted"))
+        if mounted:
+            self._run_usb_cmd("unmount", "已安全卸载 ~/iPhone")
+        else:
+            self._run_usb_cmd("mount", "已挂载 iPhone 文件目录至 ~/iPhone")
+
+    def _on_usb_tether(self, *_):
+        self._run_bg(["sudo", "-n", USB_NET_BIN, "set", "client"], "已切换 USB 网卡客户端模式（请在 iPhone 开启个人热点并信任）", timeout=15)
+
+    def _on_reverse_toggled(self, row, _):
+        if self._syncing:
+            return
+        role = "source" if row.get_active() else "sink"
+        self._run_bg(["sudo", "-n", USB_PD_BIN, role], "已开启给 iPhone 反向供电" if role == "source" else "已切回正常受电模式")
+
+
+class IphoneHubApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.IphoneHub", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or IphoneHubWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(IphoneHubApp().run(sys.argv))

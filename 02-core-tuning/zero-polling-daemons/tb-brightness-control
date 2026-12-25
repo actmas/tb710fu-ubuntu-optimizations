@@ -1,0 +1,451 @@
+#!/usr/bin/python3
+"""Single-owner, opt-in ambient brightness for the TB710FU GNOME session.
+
+Stage 11 power optimization:
+  - Watches ~/.config/tb-brightness.json via Gio.FileMonitor instead of
+    polling every 500ms while auto-brightness is disabled (0.0/s when off).
+  - Self-manages SensorProxy ClaimLight / ReleaseLight over a dedicated
+    private D-Bus connection ONLY when enabled=True and the backlight is
+    physically on (bl_power == 0), allowing ADSP SSC ambient light streams
+    to shut down completely when auto-brightness is off or the screen is blanked.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import statistics
+import sys
+import time
+from collections import deque
+
+CONFIG = Path.home() / '.config/tb-brightness.json'
+BACKLIGHT = Path('/sys/class/backlight/sy7758-backlight')
+DEFAULT = dict(enabled=False, minimum=8, maximum=100, speed='smooth')
+SPEEDS = {'smooth': (8.0, 0.02), 'normal': (5.0, 0.03), 'fast': (3.0, 0.05)}
+
+SENSOR_NAME = 'net.hadess.SensorProxy'
+SENSOR_PATH = '/net/hadess/SensorProxy'
+SENSOR_IFACE = 'net.hadess.SensorProxy'
+SYSTEM_BUS_ADDR = 'unix:path=/run/dbus/system_bus_socket'
+ACTIVE_TICK_MS = 500
+PAUSED_TICK_MS = 2000
+CLAIM_RETRY_S = 3
+CLAIM_MAX_ATTEMPTS = 20
+
+
+def should_claim_light(enabled: bool, paused: bool, sensor_owner) -> bool:
+    """Pure decision helper: hold SensorProxy ClaimLight only when active & unblanked."""
+    return bool(enabled) and (not bool(paused)) and bool(sensor_owner)
+
+
+def load_config(config_path: Path = CONFIG):
+    try:
+        data = json.loads(config_path.read_text())
+        lo, hi = float(data['minimum']), float(data['maximum'])
+        if not (math.isfinite(lo) and math.isfinite(hi) and 3 <= lo <= hi <= 100):
+            raise ValueError('invalid brightness range')
+        return dict(enabled=data.get('enabled') is True, minimum=lo, maximum=hi,
+                    speed=data.get('speed') if data.get('speed') in SPEEDS else 'smooth')
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(DEFAULT)
+
+
+def save_config(data, config_path: Path = CONFIG):
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = config_path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data) + '\n')
+    os.replace(temporary, config_path)
+
+
+def curve(lux):
+    points = [(0, .08), (1, .09), (10, .16), (100, .34),
+              (500, .50), (2000, .68), (10000, .88), (40000, 1)]
+    x = math.log1p(lux)
+    for (a, va), (b, vb) in zip(points, points[1:]):
+        if lux <= b:
+            return va + (vb-va) * (x-math.log1p(a))/(math.log1p(b)-math.log1p(a))
+    return 1.0
+
+
+class Controller:
+    def __init__(self):
+        self.samples = deque(maxlen=5)
+        self.filtered = None
+        self.expected = None
+        self.manual_until = 0
+        self.last_write = -100
+        self.was_enabled = False
+
+    def step(self, now, actual, lux, config, paused=False):
+        """Return a new brightness fraction, or None to leave hardware untouched."""
+        if not config['enabled']:
+            self.was_enabled = False
+            self.samples.clear()
+            self.filtered = None
+            self.expected = None
+            return None
+        if not self.was_enabled:
+            self.expected = actual
+            self.was_enabled = True
+            self.manual_until = 0
+        if paused:
+            self.expected = actual
+            return None
+        if self.expected is not None and abs(actual-self.expected) > .015:
+            self.expected = actual
+            self.manual_until = now + 30
+        if lux is None or not math.isfinite(lux) or not 0 <= lux <= 200000:
+            return None
+        self.samples.append(math.log1p(lux))
+        if len(self.samples) < 5:
+            return None
+        value = statistics.median(self.samples)
+        tau, rate = SPEEDS[config['speed']]
+        self.filtered = value if self.filtered is None else self.filtered + (value-self.filtered)*(1-math.exp(-.5/tau))
+        if now < self.manual_until or now-self.last_write < 1:
+            return None
+        target = max(config['minimum']/100, min(config['maximum']/100, curve(math.expm1(self.filtered))))
+        # Ignore small fluctuations, and bound every change to a gentle ramp.
+        if abs(target-actual) < .025:
+            return None
+        delta = min(rate, abs(target-actual)) * (1 if target > actual else -1)
+        self.expected = max(0.03, min(1, actual+delta))
+        self.last_write = now
+        return self.expected
+
+
+def run_daemon():
+    import gi
+    gi.require_version('Gio', '2.0')
+    from gi.repository import Gio, GLib
+    try:
+        gi.require_version('GLibUnix', '2.0')
+        from gi.repository import GLibUnix
+    except (ValueError, ImportError):
+        GLibUnix = None
+
+    settings = Gio.Settings.new('org.gnome.settings-daemon.plugins.power')
+
+    # The settings app owns the auto toggle. The native controller stays off.
+    def native_off(*_):
+        if settings.get_boolean('ambient-enabled'):
+            settings.set_boolean('ambient-enabled', False)
+
+    native_off()
+    settings.connect('changed::ambient-enabled', native_off)
+
+    sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    ses_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    maximum = int((BACKLIGHT / 'max_brightness').read_text())
+    controller = Controller()
+    loop = GLib.MainLoop()
+
+    state = {
+        'config': load_config(),
+        'last_mode': None,
+        'sensor_owner': None,
+        'claim_conn': None,
+        'claimed_owner': None,
+        'claim_attempts': 0,
+        'claim_retry_id': 0,
+        'tick_id': 0,
+        'tick_ms': 0,
+    }
+
+    def is_blanked():
+        try:
+            return int((BACKLIGHT / 'bl_power').read_text()) != 0
+        except (OSError, ValueError):
+            return False
+
+    def cancel_claim_retry():
+        if state['claim_retry_id']:
+            GLib.source_remove(state['claim_retry_id'])
+            state['claim_retry_id'] = 0
+
+    def release_light():
+        cancel_claim_retry()
+        conn = state['claim_conn']
+        if conn is not None:
+            try:
+                if state['sensor_owner'] and state['claimed_owner'] == state['sensor_owner']:
+                    conn.call_sync(
+                        SENSOR_NAME, SENSOR_PATH, SENSOR_IFACE, 'ReleaseLight',
+                        None, None, Gio.DBusCallFlags.NONE, 1000, None)
+            except Exception:
+                pass
+            try:
+                conn.close_sync(None)
+            except Exception:
+                pass
+        state['claim_conn'] = None
+        state['claimed_owner'] = None
+        state['claim_attempts'] = 0
+
+    def read_sensor_props(conn):
+        return conn.call_sync(
+            SENSOR_NAME, SENSOR_PATH,
+            'org.freedesktop.DBus.Properties', 'GetAll',
+            GLib.Variant('(s)', (SENSOR_IFACE,)),
+            GLib.VariantType.new('(a{sv})'), Gio.DBusCallFlags.NONE, 1000, None,
+        ).unpack()[0]
+
+    def schedule_claim_retry():
+        if state['claim_retry_id']:
+            return
+        if state['claim_attempts'] >= CLAIM_MAX_ATTEMPTS:
+            return
+        state['claim_retry_id'] = GLib.timeout_add_seconds(CLAIM_RETRY_S, on_claim_retry)
+
+    def on_claim_retry():
+        state['claim_retry_id'] = 0
+        ensure_light_claimed(reset_attempts=False)
+        return GLib.SOURCE_REMOVE
+
+    def ensure_light_claimed(reset_attempts=False):
+        paused = is_blanked()
+        if not should_claim_light(state['config']['enabled'], paused, state['sensor_owner']):
+            release_light()
+            return False
+
+        if reset_attempts:
+            cancel_claim_retry()
+            state['claim_attempts'] = 0
+
+        owner = state['sensor_owner']
+        if state['claim_conn'] is not None and state['claimed_owner'] == owner:
+            return True
+
+        release_light()
+        state['claim_attempts'] += 1
+        conn = None
+        try:
+            conn = Gio.DBusConnection.new_for_address_sync(
+                SYSTEM_BUS_ADDR,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None, None,
+            )
+            props = read_sensor_props(conn)
+            if not props.get('HasAmbientLight'):
+                conn.close_sync(None)
+                schedule_claim_retry()
+                return False
+            conn.call_sync(
+                SENSOR_NAME, SENSOR_PATH, SENSOR_IFACE, 'ClaimLight',
+                None, None, Gio.DBusCallFlags.NONE, 3000, None,
+            )
+            state['claim_conn'] = conn
+            state['claimed_owner'] = owner
+            state['claim_attempts'] = 0
+            cancel_claim_retry()
+            return True
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close_sync(None)
+                except Exception:
+                    pass
+            if state['claim_attempts'] in (1, CLAIM_MAX_ATTEMPTS):
+                print('light claim retry: ' + str(exc), flush=True)
+            schedule_claim_retry()
+            return False
+
+    def set_tick_interval(ms):
+        if state['tick_id'] and state['tick_ms'] == ms:
+            return
+        if state['tick_id']:
+            GLib.source_remove(state['tick_id'])
+            state['tick_id'] = 0
+            state['tick_ms'] = 0
+        if ms > 0:
+            state['tick_ms'] = ms
+            state['tick_id'] = GLib.timeout_add(ms, tick)
+
+    def apply_config_state():
+        cfg = load_config()
+        state['config'] = cfg
+        if cfg['enabled'] != state['last_mode']:
+            print('auto brightness ' + ('on' if cfg['enabled'] else 'off; manual only'), flush=True)
+            state['last_mode'] = cfg['enabled']
+        if not cfg['enabled']:
+            try:
+                actual = int((BACKLIGHT / 'brightness').read_text()) / maximum
+            except (OSError, ValueError):
+                actual = 0.0
+            controller.step(time.monotonic(), actual, None, cfg)
+            release_light()
+            set_tick_interval(0)
+            return
+        paused = is_blanked()
+        if paused:
+            release_light()
+            set_tick_interval(PAUSED_TICK_MS)
+        else:
+            ensure_light_claimed(reset_attempts=True)
+            set_tick_interval(ACTIVE_TICK_MS)
+
+    def tick():
+        cfg = state['config']
+        if not cfg['enabled']:
+            release_light()
+            state['tick_id'] = 0
+            state['tick_ms'] = 0
+            return GLib.SOURCE_REMOVE
+        try:
+            actual = int((BACKLIGHT / 'brightness').read_text()) / maximum
+            paused = is_blanked()
+            if paused:
+                release_light()
+                controller.step(time.monotonic(), actual, None, cfg, paused=True)
+                if state['tick_ms'] != PAUSED_TICK_MS:
+                    state['tick_id'] = 0
+                    state['tick_ms'] = 0
+                    set_tick_interval(PAUSED_TICK_MS)
+                    return GLib.SOURCE_REMOVE
+                return GLib.SOURCE_CONTINUE
+
+            if state['tick_ms'] != ACTIVE_TICK_MS:
+                state['tick_id'] = 0
+                state['tick_ms'] = 0
+                ensure_light_claimed(reset_attempts=True)
+                set_tick_interval(ACTIVE_TICK_MS)
+                return GLib.SOURCE_REMOVE
+
+            if state['claim_conn'] is None or state['claimed_owner'] != state['sensor_owner']:
+                if not ensure_light_claimed(reset_attempts=False):
+                    return GLib.SOURCE_CONTINUE
+
+            props = read_sensor_props(state['claim_conn'])
+            lux = (
+                props.get('LightLevel')
+                if props.get('HasAmbientLight') and props.get('LightLevelUnit', 'lux') == 'lux'
+                else None
+            )
+            target = controller.step(time.monotonic(), actual, lux, cfg, paused=False)
+            if target is not None:
+                raw = round(target * maximum)
+                (BACKLIGHT / 'brightness').write_text(str(raw))
+                controller.expected = raw / maximum
+        except Exception as exc:
+            print('brightness unchanged: ' + str(exc), flush=True)
+        return GLib.SOURCE_CONTINUE
+
+    def on_config_dir_changed(_monitor, file_obj, other_file, _event_type):
+        names = set()
+        if file_obj is not None:
+            names.add(file_obj.get_basename())
+        if other_file is not None:
+            names.add(other_file.get_basename())
+        if CONFIG.name in names:
+            apply_config_state()
+
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    cfg_monitor = Gio.File.new_for_path(str(CONFIG.parent)).monitor_directory(
+        Gio.FileMonitorFlags.NONE, None
+    )
+    cfg_monitor.connect('changed', on_config_dir_changed)
+
+    def on_sensor_appeared(_conn, _name, owner):
+        state['sensor_owner'] = owner
+        if state['config']['enabled'] and not is_blanked():
+            ensure_light_claimed(reset_attempts=True)
+
+    def on_sensor_vanished(_conn, _name):
+        state['sensor_owner'] = None
+        release_light()
+
+    watch_id = Gio.bus_watch_name_on_connection(
+        sys_bus, SENSOR_NAME, Gio.BusNameWatcherFlags.NONE,
+        on_sensor_appeared, on_sensor_vanished,
+    )
+
+    def on_screensaver_changed(_conn, _sender, _path, _iface, _signal, params):
+        if not state['config']['enabled']:
+            return
+        try:
+            (active,) = params.unpack()
+        except Exception:
+            return
+        if not active:
+            # Screen unlocked/unblanked: resume fast tick & light claim immediately.
+            apply_config_state()
+
+    ss_sub_id = ses_bus.signal_subscribe(
+        'org.gnome.ScreenSaver',
+        'org.gnome.ScreenSaver',
+        'ActiveChanged',
+        '/org/gnome/ScreenSaver',
+        None,
+        Gio.DBusSignalFlags.NONE,
+        on_screensaver_changed,
+    )
+
+    def stop(*_):
+        set_tick_interval(0)
+        release_light()
+        if watch_id:
+            Gio.bus_unwatch_name(watch_id)
+        if ss_sub_id:
+            ses_bus.signal_unsubscribe(ss_sub_id)
+        loop.quit()
+        return False
+
+    add_sig = GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        add_sig(GLib.PRIORITY_DEFAULT, signum, stop)
+
+    apply_config_state()
+    try:
+        loop.run()
+    finally:
+        release_light()
+
+
+def run_settings():
+    import gi
+    gi.require_version('Gtk', '4.0')
+    from gi.repository import Gtk, GLib
+    app = Gtk.Application(application_id='org.tb710fu.BrightnessSettings')
+    def activate(app):
+        cfg = load_config()
+        win = Gtk.ApplicationWindow(application=app, title='亮度设置', default_width=500, default_height=420)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
+        win.set_child(box)
+        heading = Gtk.Label(label='亮度设置', xalign=0)
+        heading.add_css_class('title-1'); box.append(heading)
+        row = Gtk.Box(spacing=16)
+        row.append(Gtk.Label(label='自动亮度', xalign=0, hexpand=True))
+        toggle = Gtk.Switch(active=cfg['enabled'], valign=Gtk.Align.CENTER); row.append(toggle); box.append(row)
+        box.append(Gtk.Label(label='关闭时只手动调节；开启后平缓跟随光照。\n使用本页开关，系统原生自动调光保持关闭。', xalign=0, wrap=True))
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        controls.set_sensitive(cfg['enabled']); box.append(controls)
+        def persist(*_):
+            if upper.get_value() < lower.get_value():
+                upper.set_value(lower.get_value())
+            cfg['enabled'] = toggle.get_active()
+            cfg['minimum'] = lower.get_value()
+            cfg['maximum'] = max(cfg['minimum'], upper.get_value())
+            cfg['speed'] = ('smooth', 'normal', 'fast')[speed.get_selected()]
+            save_config(cfg)
+            controls.set_sensitive(cfg['enabled'])
+        controls.append(Gtk.Label(label='自动调节范围（%）', xalign=0))
+        lower = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 100, 1)
+        lower.set_value(cfg['minimum']); lower.set_draw_value(True); controls.append(Gtk.Label(label='最低亮度', xalign=0)); controls.append(lower)
+        upper = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3, 100, 1)
+        upper.set_value(cfg['maximum']); upper.set_draw_value(True); controls.append(Gtk.Label(label='最高亮度', xalign=0)); controls.append(upper)
+        speed = Gtk.DropDown.new_from_strings(['平稳', '标准', '较快'])
+        speed.set_selected(('smooth', 'normal', 'fast').index(cfg['speed']))
+        controls.append(Gtk.Label(label='变化速度', xalign=0)); controls.append(speed)
+        box.append(Gtk.Label(label='手动调整请使用系统亮度滑块。自动模式下手动调整后，暂停自动调节 30 秒。', wrap=True, xalign=0))
+        toggle.connect('notify::active', persist); lower.connect('value-changed', persist); upper.connect('value-changed', persist); speed.connect('notify::selected', persist)
+        win.present()
+    app.connect('activate', activate)
+    return app.run(None)
+
+
+if __name__ == '__main__':
+    if '--settings' in sys.argv:
+        sys.exit(run_settings())
+    run_daemon()

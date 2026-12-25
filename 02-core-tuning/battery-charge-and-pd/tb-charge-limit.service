@@ -1,0 +1,13 @@
+[Unit]
+Description=TB710FU Hardware Battery Charge Limit Persistence (qcom_battmgr)
+After=tb-battery-recover.service systemd-udev-settle.service
+Wants=tb-battery-recover.service
+ConditionPathExists=/sys/class/power_supply/battery/charge_control_end_threshold
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb-charge-ctl restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

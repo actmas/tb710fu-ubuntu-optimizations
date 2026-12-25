@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tb-powerctl: Management & Standby Diagnostics CLI for TB710FU Power V2.4."""
+"""tb-powerctl: Management & Standby Diagnostics CLI for TB710FU Power V2.5."""
 import hashlib
 import json
 import os
@@ -114,8 +114,21 @@ def cmd_cycles(limit: int = 10):
         )
         if pwr is not None:
             line += f" | avg={pwr*1000:.0f}mW ({pph}%/h)"
+        extras = []
+        if "pcm0p_state" in pre:
+            extras.append(f"pcm0p={pre.get('pcm0p_state')}")
+        if pre.get("aw882xx_total"):
+            extras.append(f"aw_off={pre.get('aw882xx_stopped', 0)}/{pre.get('aw882xx_total')}")
         if pre.get("lpass_all_suspended") != "":
-            line += f" | lpass_susp={pre.get('lpass_all_suspended')} bt_off={pre.get('bt_soft_blocked')} mhi0={pre.get('mhi0_wakeup')}"
+            extras.append(f"lpass_susp={pre.get('lpass_all_suspended')}")
+        elif pre.get("lpass_collapse_mode"):
+            extras.append(f"lpass={pre.get('lpass_collapse_mode')}")
+        if pre.get("bt_soft_blocked") is not None:
+            extras.append(f"bt_off={pre.get('bt_soft_blocked')}")
+        if pre.get("mhi0_wakeup"):
+            extras.append(f"mhi0={pre.get('mhi0_wakeup')}")
+        if extras:
+            line += " | " + " ".join(extras)
         if aosd or cxsd or adsp:
             line += (
                 f" | AOSD:+{aosd.get('count_delta','-')}/{aosd.get('dur_sec','-')}s"
@@ -143,7 +156,37 @@ def cmd_standby_audit():
     print(f"  mem_sleep: {mem_sleep}")
     print(f"  UFS spm_lvl: {ufs_spm} ({ufs_dev}/{ufs_lnk})")
 
-    print("\n=== [2] SoundWire / WCD9390 / LPASS Audio Chain (Live) ===")
+    print("\n=== [2] AW882xx TDM Speakers & SoundWire / LPASS Audio Chain (Live) ===")
+    pcm0p_raw = _read(Path("/proc/asound/card0/pcm0p/sub0/status"), default="missing")
+    pcm0p_first = pcm0p_raw.splitlines()[0].strip() if pcm0p_raw else "missing"
+    pcm0p_st = pcm0p_first.split(":", 1)[1].strip() if pcm0p_first.startswith("state:") else pcm0p_first
+    print(f"  pcm0p (MultiMedia1 TDM): {pcm0p_st}")
+    for addr in ("0-0034", "0-0035", "0-0036", "0-0037"):
+        rp = Path("/sys/bus/i2c/devices") / addr / "reg"
+        if not rp.is_file():
+            continue
+        r01 = r04 = None
+        try:
+            for line in rp.read_text(errors="replace").splitlines():
+                if line.startswith("reg:0x01="):
+                    r01 = int(line.split("=", 1)[1].strip(), 16)
+                elif line.startswith("reg:0x04="):
+                    r04 = int(line.split("=", 1)[1].strip(), 16)
+                if r01 is not None and r04 is not None:
+                    break
+        except (OSError, ValueError):
+            pass
+        if r01 is None or r04 is None:
+            tag = "UNREADABLE"
+        elif (r01 & 0x0211) == 0x0211 and (r04 & 0x0103) == 0:
+            tag = "LOCKED"
+        elif (r01 & 0x0211) == 0 and (r04 & 0x0003) == 0x0003:
+            tag = "STOPPED"
+        else:
+            tag = "UNLOCKED!"
+        r01_s = f"0x{r01:04x}" if r01 is not None else "-"
+        r04_s = f"0x{r04:04x}" if r04 is not None else "-"
+        print(f"  aw882xx {addr:12s} reg01={r01_s} reg04={r04_s} state={tag}")
     sdw_nodes = [
         ("sdw:2:0", Path("/sys/bus/soundwire/devices/sdw:2:0:0217:010e:00:4")),
         ("sdw:3:0", Path("/sys/bus/soundwire/devices/sdw:3:0:0217:010e:00:3")),
@@ -188,7 +231,7 @@ def cmd_standby_audit():
 
     print("\n=== [4] WCN7850 Bluetooth & Wi-Fi MHI Wakeup ===")
     mhi_wake = _read(Path("/sys/bus/mhi/devices/mhi0/power/wakeup"))
-    print(f"  mhi0/power/wakeup: {mhi_wake} (masked to disabled during s2idle by V2.4 hook)")
+    print(f"  mhi0/power/wakeup: {mhi_wake} (masked to disabled during s2idle by V2.5 hook)")
     for n in sorted(Path("/sys/class/rfkill").glob("rfkill*")):
         print(f"  {n.name} ({_read(n/'type')}): soft={_read(n/'soft')} hard={_read(n/'hard')}")
 

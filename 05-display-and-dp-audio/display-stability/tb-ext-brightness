@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""TB710FU External DP/HDMI Monitor Hardware Brightness Controller via DDC/CI (ddcutil)."""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def external_dp_connected() -> bool:
+    for p in Path("/sys/class/drm").glob("card*-DP-*"):
+        try:
+            if (p / "status").read_text().strip() == "connected":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def run(cmd, timeout=6):
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+
+
+def get_status() -> dict:
+    connected = external_dp_connected()
+    installed = bool(shutil.which("ddcutil"))
+    if not connected or not installed:
+        return {
+            "connected": connected,
+            "installed": installed,
+            "supported": False,
+            "brightness": -1,
+            "max_brightness": 100,
+        }
+    p = run(["ddcutil", "--brief", "getvcp", "10"], timeout=5)
+    # Format: VCP 10 C 65 100
+    m = re.search(r"VCP\s+10\s+C\s+(\d+)\s+(\d+)", p.stdout or "")
+    if m:
+        return {
+            "connected": True,
+            "installed": True,
+            "supported": True,
+            "brightness": int(m.group(1)),
+            "max_brightness": int(m.group(2)),
+        }
+    return {
+        "connected": True,
+        "installed": True,
+        "supported": False,
+        "brightness": -1,
+        "max_brightness": 100,
+    }
+
+
+def set_brightness(val: int):
+    if not shutil.which("ddcutil"):
+        sys.exit("ERROR: 未安装 ddcutil")
+    if not external_dp_connected():
+        sys.exit("ERROR: 未检测到外接 DP/HDMI 显示器")
+    val = max(0, min(100, val))
+    p = run(["ddcutil", "setvcp", "10", str(val)], timeout=6)
+    if p.returncode != 0:
+        sys.exit(f"ERROR: DDC/CI 调节失败: {(p.stderr or p.stdout).strip()}")
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+    elif cmd == "set" and len(sys.argv) >= 3:
+        set_brightness(int(sys.argv[2]))
+    elif cmd in ("up", "down"):
+        st = get_status()
+        if not st["supported"]:
+            sys.exit("ERROR: 外接显示器不支持 DDC/CI 或未连接")
+        delta = int(sys.argv[2]) if len(sys.argv) >= 3 else 10
+        nxt = st["brightness"] + (delta if cmd == "up" else -delta)
+        set_brightness(nxt)
+    else:
+        sys.exit("Usage: tb-ext-brightness [status | set <0..100> | up [step] | down [step]]")
+
+
+if __name__ == "__main__":
+    main()

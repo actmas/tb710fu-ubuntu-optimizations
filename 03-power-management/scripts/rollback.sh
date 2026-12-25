@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# TB710FU Power Management V2.4 Safe Rollback Script
-# - Default: restores exact pre-V2.4 backup snapshot without disturbing active work
+# TB710FU Power Management V2.5 Safe Rollback Script
+# - Default: restores exact pre-upgrade backup snapshot without disturbing active work
 # - Optional --to-v1: removes V2 completely and re-enables legacy V1 units
 set -euo pipefail
 
@@ -40,13 +40,20 @@ if [[ "$TO_V1" -eq 0 && -n "$LATEST_BACKUP" && -d "$LATEST_BACKUP/files" ]]; the
     /usr/local/bin/tb-powerctl \
     /etc/tb-powerd.conf \
     /etc/systemd/system/tb-powerd.service \
-    /usr/lib/systemd/system-sleep/tb-power-v2-sleep; do
+    /usr/lib/systemd/system-sleep/tb-power-v2-sleep \
+    /etc/systemd/system/iio-sensor-proxy.service.d/20-tb-power-v2-sleep.conf \
+    /etc/systemd/system/tb-sensor-recover.service.d/20-tb-power-v2-sleep.conf \
+    /etc/systemd/system/tb-sensors-resume.service; do
     if [[ -e "$LATEST_BACKUP/files$f" ]]; then
+      mkdir -p "$(dirname "$f")"
       cp -a "$LATEST_BACKUP/files$f" "$f"
       echo "  [RESTORED] $f"
     fi
   done
   systemctl daemon-reload
+  if [[ -f /etc/systemd/system/tb-sensors-resume.service ]]; then
+    systemctl enable tb-sensors-resume.service 2>/dev/null || true
+  fi
   systemctl restart tb-powerd.service
   echo "已无感回滚至升级前快照（$LATEST_BACKUP）。"
   exit 0

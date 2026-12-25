@@ -33,7 +33,7 @@ has_arg "--enable-wayland-ime" "$@" || EXTRA_FLAGS+=(--enable-wayland-ime)
 has_arg "--wayland-text-input-version" "$@" || EXTRA_FLAGS+=(--wayland-text-input-version=3)
 has_arg "--disable-quic" "$@" || EXTRA_FLAGS+=(--disable-quic)
 has_arg "--ignore-gpu-blocklist" "$@" || EXTRA_FLAGS+=(--ignore-gpu-blocklist)
-has_arg "--enable-features" "$@" || EXTRA_FLAGS+=(--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiIgnoreDriverChecks)
+has_arg "--enable-features" "$@" || EXTRA_FLAGS+=(--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiVideoDecoder,VaapiVideoEncoder,AcceleratedVideoEncoder,VaapiIgnoreDriverChecks)
 
 if [[ -x "$MESA_RUN" ]]; then
   exec "$MESA_RUN" --chrome "$REAL_BIN" "${EXTRA_FLAGS[@]}" "$@"

@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# TB710FU Wave 16: On-Demand USB/IP Network USB Passthrough Manager
+#   - Auto-resolves real ARM64 usbip/usbipd binary under /usr/lib/linux-tools-*/
+#   - Zero background footprint when OFF; dedicated nftables table inet tb_usbip restricts TCP 3240
+#     strictly to private LAN (RFC1918), Tailscale (tailscale0 / 100.64/10), and USB (usb0).
+# Usage: sudo tb-usbip <status|server-on|server-off|bind <busid>|unbind <busid>|remote-list <host>|attach <host> <busid>|detach <port>>
+set -euo pipefail
+
+NFT_TABLE="tb_usbip"
+UNIT="tb-usbipd.service"
+PORT=3240
+
+find_tool() {
+    local name="$1"
+    local p
+    for p in /usr/lib/linux-tools-*/"$name" /usr/lib/linux-tools/*/"$name"; do
+        if [[ -x "$p" ]]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+USBIP_BIN="$(find_tool usbip || true)"
+USBIPD_BIN="$(find_tool usbipd || true)"
+
+require_root() {
+    [[ "${EUID:-$(id -u)}" -eq 0 ]] || { echo "ERROR: 需要 sudo 权限" >&2; exit 1; }
+}
+
+require_bins() {
+    if [[ -z "$USBIP_BIN" || -z "$USBIPD_BIN" ]]; then
+        echo "ERROR: 未找到 usbip 可执行文件（请先运行 Wave 16 部署脚本安装 linux-tools）" >&2
+        exit 1
+    fi
+}
+
+apply_firewall() {
+    nft -f - <<EOF
+table inet ${NFT_TABLE}
+delete table inet ${NFT_TABLE}
+table inet ${NFT_TABLE} {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        tcp dport ${PORT} iifname { "lo", "tailscale0", "usb0", "ap0" } accept
+        tcp dport ${PORT} ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } accept
+        tcp dport ${PORT} drop
+    }
+}
+EOF
+}
+
+clear_firewall() {
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+}
+
+cmd_server_on() {
+    require_root
+    require_bins
+    modprobe usbip-core
+    modprobe usbip-host
+    apply_firewall
+    systemctl stop "$UNIT" 2>/dev/null || true
+    systemctl reset-failed "$UNIT" 2>/dev/null || true
+    systemd-run --unit="$UNIT" --collect \
+        --description="TB710FU On-Demand USB/IP Host Daemon" \
+        "$USBIPD_BIN" --tcp-port "$PORT" >/dev/null
+    sleep 0.3
+    echo "[OK] USB/IP 共享服务已启动 (TCP ${PORT} · 仅限局域网/Tailscale)"
+}
+
+cmd_server_off() {
+    require_root
+    systemctl stop "$UNIT" 2>/dev/null || true
+    systemctl reset-failed "$UNIT" 2>/dev/null || true
+    # Unbind any devices currently claimed by usbip-host
+    if [[ -n "$USBIP_BIN" && -d /sys/bus/usb/drivers/usbip-host ]]; then
+        for d in /sys/bus/usb/drivers/usbip-host/*-*; do
+            [[ -e "$d" ]] || continue
+            "$USBIP_BIN" unbind -b "$(basename "$d")" >/dev/null 2>&1 || true
+        done
+    fi
+    clear_firewall
+    echo "[OK] USB/IP 共享服务已关闭并撤销防火墙规则"
+}
+
+cmd_status() {
+    python3 - "$USBIP_BIN" "$USBIPD_BIN" "$UNIT" "$PORT" <<'PYEOF'
+import json, re, subprocess, sys
+from pathlib import Path
+
+usbip_bin, usbipd_bin, unit, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=5)
+        return p.returncode == 0, (p.stdout or "").strip()
+    except Exception:
+        return False, ""
+
+installed = bool(usbip_bin and usbipd_bin)
+ok_act, out_act = run(["systemctl", "is-active", unit])
+daemon_running = ok_act and out_act == "active"
+
+local_devs = []
+bound_ids = set()
+drv_dir = Path("/sys/bus/usb/drivers/usbip-host")
+if drv_dir.is_dir():
+    for x in drv_dir.iterdir():
+        if "-" in x.name and ":" not in x.name:
+            bound_ids.add(x.name)
+
+if usbip_bin:
+    ok_l, out_l = run([usbip_bin, "list", "-p", "-l"])
+    for line in out_l.splitlines():
+        m = re.match(r"busid=([^#]+)#usbid=([^#]+)#", line.strip())
+        if not m:
+            continue
+        bid, usbid = m.group(1), m.group(2)
+        prod = ""
+        try:
+            pdir = Path("/sys/bus/usb/devices") / bid
+            mfg = (pdir / "manufacturer").read_text().strip() if (pdir / "manufacturer").exists() else ""
+            prd = (pdir / "product").read_text().strip() if (pdir / "product").exists() else ""
+            prod = " ".join(x for x in (mfg, prd) if x)
+        except OSError:
+            pass
+        local_devs.append({
+            "busid": bid,
+            "usbid": usbid,
+            "name": prod or usbid,
+            "bound": bid in bound_ids,
+        })
+
+imported = []
+if usbip_bin and Path("/sys/devices/platform/vhci_hcd.0").exists():
+    ok_p, out_p = run([usbip_bin, "port"])
+    cur_port = None
+    for line in out_p.splitlines():
+        mp = re.match(r"Port\s+(\d+):", line.strip())
+        if mp:
+            cur_port = {"port": int(mp.group(1)), "desc": line.strip(), "remote": ""}
+            imported.append(cur_port)
+        elif cur_port is not None and "usbip://" in line:
+            cur_port["remote"] = line.strip()
+
+ips = []
+ok_ip, out_ip = run(["ip", "-4", "-br", "addr"])
+for line in out_ip.splitlines():
+    parts = line.split()
+    if len(parts) >= 3 and parts[0] not in ("lo", "tun0"):
+        for tok in parts[2:]:
+            ip = tok.split("/")[0]
+            if not ip.startswith("127."):
+                ips.append(f"{parts[0]}:{ip}")
+
+print(json.dumps({
+    "installed": installed,
+    "usbip_bin": usbip_bin,
+    "daemon_running": daemon_running,
+    "port": port,
+    "ips": ips,
+    "local_devices": local_devs,
+    "imported_ports": imported,
+}, ensure_ascii=False))
+PYEOF
+}
+
+case "${1:-status}" in
+    status) cmd_status ;;
+    server-on) cmd_server_on ;;
+    server-off) cmd_server_off ;;
+    bind)
+        require_root; require_bins
+        busid="${2:-}"
+        [[ "$busid" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || { echo "ERROR: 无效 busid: $busid" >&2; exit 2; }
+        modprobe usbip-core && modprobe usbip-host
+        "$USBIP_BIN" bind -b "$busid"
+        ;;
+    unbind)
+        require_root; require_bins
+        busid="${2:-}"
+        [[ "$busid" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || { echo "ERROR: 无效 busid: $busid" >&2; exit 2; }
+        "$USBIP_BIN" unbind -b "$busid"
+        ;;
+    remote-list)
+        require_bins
+        host="${2:-}"
+        [[ -n "$host" ]] || { echo "ERROR: 请指定远端 IP/主机名" >&2; exit 2; }
+        "$USBIP_BIN" list -r "$host"
+        ;;
+    attach)
+        require_root; require_bins
+        host="${2:-}"; busid="${3:-}"
+        [[ -n "$host" && "$busid" =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || { echo "ERROR: 用法 attach <host> <busid>" >&2; exit 2; }
+        modprobe usbip-core && modprobe vhci-hcd
+        "$USBIP_BIN" attach -r "$host" -b "$busid"
+        ;;
+    detach)
+        require_root; require_bins
+        port_id="${2:-}"
+        [[ "$port_id" =~ ^[0-9]+$ ]] || { echo "ERROR: 无效端口号: $port_id" >&2; exit 2; }
+        "$USBIP_BIN" detach -p "$port_id"
+        ;;
+    *)
+        echo "Usage: tb-usbip [status|server-on|server-off|bind <busid>|unbind <busid>|remote-list <host>|attach <host> <busid>|detach <port>]" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# TB710FU Wave 5 + Wave 9: Unified suspend/resume state guard for Waves 1-8 optimizations
+#   - Pre-sleep : gracefully stop active tb-wifi-ap (preventing zombie ap0/hostapd on wake)
+#                 and safely unbind active tb-usb-display (g_display) to avoid UDC sleep conflict
+#   - Post-wake : async restore (0ms resume delay) of battery charge limit (explicit PMIC-Glink
+#                 write), WoWLAN (only if tb-wowlan.service is enabled), Cortex-X4 performance
+#                 policy, and previously active hotspot.
+set -u
+
+MARKER="/run/tb-wifi-ap-resume-restore"
+HOSTAPD_PID="/run/tb-wifi-ap/hostapd.pid"
+DISP_UDC="/sys/kernel/config/usb_gadget/g_display/UDC"
+
+case "${1:-}" in
+    pre)
+        rm -f "$MARKER"
+        if [[ -s "$HOSTAPD_PID" ]]; then
+            pid="$(cat "$HOSTAPD_PID" 2>/dev/null || true)"
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                touch "$MARKER"
+                /usr/local/sbin/tb-wifi-ap stop >/dev/null 2>&1 || true
+            fi
+        fi
+        if [[ -r "$DISP_UDC" ]] && [[ -n "$(cat "$DISP_UDC" 2>/dev/null || true)" ]]; then
+            [ -x /usr/local/sbin/tb-usb-display ] && /usr/local/sbin/tb-usb-display off >/dev/null 2>&1 || true
+        fi
+        if [[ -r /sys/kernel/config/usb_gadget/g_av/UDC ]] && [[ -n "$(cat /sys/kernel/config/usb_gadget/g_av/UDC 2>/dev/null || true)" ]]; then
+            [ -x /usr/local/sbin/tb-usb-av-gadget ] && /usr/local/sbin/tb-usb-av-gadget off >/dev/null 2>&1 || true
+        fi
+        if [[ -r /sys/kernel/config/usb_gadget/g_pro/UDC ]] && [[ -n "$(cat /sys/kernel/config/usb_gadget/g_pro/UDC 2>/dev/null || true)" ]]; then
+            [ -x /usr/local/sbin/tb-usb-gadget-pro ] && /usr/local/sbin/tb-usb-gadget-pro off >/dev/null 2>&1 || true
+        fi
+        if systemctl is-active --quiet tb-usbipd.service 2>/dev/null; then
+            [ -x /usr/local/sbin/tb-usbip ] && /usr/local/sbin/tb-usbip server-off >/dev/null 2>&1 || true
+        fi
+        ;;
+    post)
+        systemd-run --no-block --collect --unit=tb710fu-opt-resume-restore \
+            /bin/bash -c '
+                sleep 1.8
+                [ -x /usr/local/sbin/tb-charge-ctl ] && /usr/local/sbin/tb-charge-ctl restore >/dev/null 2>&1 || true
+                if systemctl is-enabled --quiet tb-wowlan.service 2>/dev/null; then
+                    [ -x /usr/local/sbin/tb-wowlan ] && /usr/local/sbin/tb-wowlan on >/dev/null 2>&1 || true
+                fi
+                systemctl restart tb710fu-profile-tuning.service >/dev/null 2>&1 || true
+                if [ -f /run/tb-wifi-ap-resume-restore ]; then
+                    rm -f /run/tb-wifi-ap-resume-restore
+                    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                        iw dev wlp1s0 link 2>/dev/null | grep -q "Connected to" && break
+                        sleep 0.5
+                    done
+                    [ -x /usr/local/sbin/tb-wifi-ap ] && /usr/local/sbin/tb-wifi-ap start >/dev/null 2>&1 || true
+                fi
+            ' >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0

@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 16: USB-C Driver-Free Touchpad, Boot Keyboard & StreamDeck Macro Panel.
+
+Drives /dev/hidg0 (8-byte USB Boot Keyboard, works even in BIOS/UEFI!) and
+/dev/hidg1 (4-byte Relative Mouse + Scroll Wheel) via /usr/local/sbin/tb-usb-gadget-pro hid.
+Zero host software required on Windows, macOS, Linux, Raspberry Pi, iPad, or BIOS/UEFI.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+HELPER = "/usr/local/sbin/tb-usb-gadget-pro"
+KBD_DEV = "/dev/hidg0"
+MOUSE_DEV = "/dev/hidg1"
+
+# USB HID Modifier bitmask
+MOD_LCTRL = 0x01
+MOD_LSHIFT = 0x02
+MOD_LALT = 0x04
+MOD_LGUI = 0x08
+
+# Standard USB HID Usage Table (Keyboard/Keypad Page 0x07)
+KEY_CODES = {
+    "a": 0x04, "b": 0x05, "c": 0x06, "d": 0x07, "e": 0x08, "f": 0x09, "g": 0x0A,
+    "h": 0x0B, "i": 0x0C, "j": 0x0D, "k": 0x0E, "l": 0x0F, "m": 0x10, "n": 0x11,
+    "o": 0x12, "p": 0x13, "q": 0x14, "r": 0x15, "s": 0x16, "t": 0x17, "u": 0x18,
+    "v": 0x19, "w": 0x1A, "x": 0x1B, "y": 0x1C, "z": 0x1D,
+    "1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21, "5": 0x22, "6": 0x23, "7": 0x24,
+    "8": 0x25, "9": 0x26, "0": 0x27,
+    "enter": 0x28, "esc": 0x29, "backspace": 0x2A, "tab": 0x2B, "space": 0x2C,
+    "-": 0x2D, "=": 0x2E, "[": 0x2F, "]": 0x30, "\\": 0x31, ";": 0x33, "'": 0x34,
+    "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38,
+    "f1": 0x3A, "f2": 0x3B, "f3": 0x3C, "f4": 0x3D, "f5": 0x3E, "f6": 0x3F,
+    "f7": 0x40, "f8": 0x41, "f9": 0x42, "f10": 0x43, "f11": 0x44, "f12": 0x45,
+    "prtsc": 0x46, "ins": 0x49, "home": 0x4A, "pgup": 0x4B, "del": 0x4C,
+    "end": 0x4D, "pgdn": 0x4E, "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52,
+}
+
+SHIFT_MAP = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8",
+    "(": "9", ")": "0", "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";",
+    "\"": "'", "~": "`", "<": ",", ">": ".", "?": "/",
+}
+
+GDK_SPECIAL = {
+    Gdk.KEY_Return: 0x28, Gdk.KEY_KP_Enter: 0x28, Gdk.KEY_Escape: 0x29,
+    Gdk.KEY_BackSpace: 0x2A, Gdk.KEY_Tab: 0x2B, Gdk.KEY_space: 0x2C,
+    Gdk.KEY_Delete: 0x4C, Gdk.KEY_Insert: 0x49, Gdk.KEY_Home: 0x4A, Gdk.KEY_End: 0x4D,
+    Gdk.KEY_Page_Up: 0x4B, Gdk.KEY_Page_Down: 0x4E,
+    Gdk.KEY_Right: 0x4F, Gdk.KEY_Left: 0x50, Gdk.KEY_Down: 0x51, Gdk.KEY_Up: 0x52,
+    Gdk.KEY_F1: 0x3A, Gdk.KEY_F2: 0x3B, Gdk.KEY_F3: 0x3C, Gdk.KEY_F4: 0x3D,
+    Gdk.KEY_F5: 0x3E, Gdk.KEY_F6: 0x3F, Gdk.KEY_F7: 0x40, Gdk.KEY_F8: 0x41,
+    Gdk.KEY_F9: 0x42, Gdk.KEY_F10: 0x43, Gdk.KEY_F11: 0x44, Gdk.KEY_F12: 0x45,
+}
+
+
+def run_helper(args: list[str], timeout: int = 12) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(["sudo", "-n", HELPER, *args], text=True, capture_output=True, timeout=timeout)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+class HidWriter:
+    """Thread-safe non-blocking HID packet writer for /dev/hidg0 and /dev/hidg1."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._kbd_fd: int | None = None
+        self._mouse_fd: int | None = None
+
+    def close(self):
+        with self._lock:
+            for attr in ("_kbd_fd", "_mouse_fd"):
+                fd = getattr(self, attr)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    setattr(self, attr, None)
+
+    def _open_fd(self, path: str, attr: str) -> int | None:
+        fd = getattr(self, attr)
+        if fd is not None:
+            return fd
+        if not os.path.exists(path):
+            return None
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            setattr(self, attr, fd)
+            return fd
+        except OSError:
+            return None
+
+    def _write_raw(self, path: str, attr: str, data: bytes) -> bool:
+        with self._lock:
+            fd = self._open_fd(path, attr)
+            if fd is None:
+                return False
+            try:
+                os.write(fd, data)
+                return True
+            except BlockingIOError:
+                return False
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+                return False
+
+    def mouse(self, buttons: int = 0, dx: int = 0, dy: int = 0, wheel: int = 0) -> bool:
+        def clamp(v: int) -> int:
+            return max(-127, min(127, int(v))) & 0xFF
+        pkt = bytes([buttons & 0x07, clamp(dx), clamp(dy), clamp(wheel)])
+        return self._write_raw(MOUSE_DEV, "_mouse_fd", pkt)
+
+    def key_tap(self, mod: int, keycode: int, hold_ms: int = 24) -> bool:
+        ok = self._write_raw(KBD_DEV, "_kbd_fd", bytes([mod & 0xFF, 0, keycode & 0xFF, 0, 0, 0, 0, 0]))
+        if ok:
+            time.sleep(hold_ms / 1000.0)
+            self._write_raw(KBD_DEV, "_kbd_fd", bytes(8))
+        return ok
+
+    def type_ascii(self, text: str) -> int:
+        sent = 0
+        for ch in text:
+            mod = 0
+            code = 0
+            if ch == "\n":
+                code = KEY_CODES["enter"]
+            elif ch == "\t":
+                code = KEY_CODES["tab"]
+            elif ch == " ":
+                code = KEY_CODES["space"]
+            elif "A" <= ch <= "Z":
+                mod = MOD_LSHIFT
+                code = KEY_CODES[ch.lower()]
+            elif ch in SHIFT_MAP:
+                mod = MOD_LSHIFT
+                code = KEY_CODES[SHIFT_MAP[ch]]
+            elif ch in KEY_CODES:
+                code = KEY_CODES[ch]
+            if code:
+                if self.key_tap(mod, code, hold_ms=14):
+                    sent += 1
+                time.sleep(0.012)
+        return sent
+
+
+class TouchpadArea(Gtk.DrawingArea):
+    """Precision touch/drag surface with dedicated right-edge scroll rail."""
+
+    def __init__(self, hid: HidWriter, get_sens):
+        super().__init__()
+        self._hid = hid
+        self._get_sens = get_sens
+        self._buttons = 0
+        self._last_x = 0.0
+        self._last_y = 0.0
+        self._rem_x = 0.0
+        self._rem_y = 0.0
+        self._scroll_acc = 0.0
+        self._in_scroll_rail = False
+        self._active_pos: tuple[float, float] | None = None
+
+        self.set_content_height(270)
+        self.set_hexpand(True)
+        self.set_draw_func(self._on_draw)
+
+        drag = Gtk.GestureDrag()
+        drag.set_button(0)
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+        click = Gtk.GestureClick()
+        click.set_button(0)
+        click.connect("released", self._on_tap)
+        self.add_controller(click)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_wheel)
+        self.add_controller(scroll)
+
+    def set_button_state(self, mask: int, pressed: bool):
+        if pressed:
+            self._buttons |= mask
+        else:
+            self._buttons &= ~mask
+        self._hid.mouse(self._buttons, 0, 0, 0)
+
+    def _on_draw(self, _area, cr, width, height):
+        # Surface background
+        cr.set_source_rgba(0.16, 0.19, 0.24, 0.92)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Right-edge vertical scroll rail
+        rail_w = max(44.0, width * 0.12)
+        rail_x = width - rail_w
+        cr.set_source_rgba(0.24, 0.29, 0.37, 0.95)
+        cr.rectangle(rail_x, 0, rail_w, height)
+        cr.fill()
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+        cr.set_line_width(1.2)
+        cr.move_to(rail_x, 8)
+        cr.line_to(rail_x, height - 8)
+        cr.stroke()
+
+        # Labels
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.45)
+        cr.select_font_face("Sans", 0, 0)
+        cr.set_font_size(14)
+        cr.move_to(18, 30)
+        cr.show_text("触控板滑动区（单指移动 · 轻点左键）")
+        cr.set_font_size(12)
+        cr.move_to(rail_x + 10, height / 2 - 6)
+        cr.show_text("滚轮")
+        cr.move_to(rail_x + 12, height / 2 + 12)
+        cr.show_text("↕")
+
+        if self._active_pos is not None:
+            px, py = self._active_pos
+            cr.set_source_rgba(0.35, 0.68, 1.0, 0.42)
+            cr.arc(px, py, 20, 0, 6.283)
+            cr.fill()
+
+    def _on_drag_begin(self, _g, start_x, start_y):
+        w = max(1.0, float(self.get_width()))
+        rail_w = max(44.0, w * 0.12)
+        self._in_scroll_rail = start_x >= (w - rail_w)
+        self._last_x = 0.0
+        self._last_y = 0.0
+        self._rem_x = 0.0
+        self._rem_y = 0.0
+        self._scroll_acc = 0.0
+        self._active_pos = (start_x, start_y)
+        self.queue_draw()
+
+    def _on_drag_update(self, g, off_x, off_y):
+        ok, sx, sy = g.get_start_point()
+        if ok:
+            self._active_pos = (sx + off_x, sy + off_y)
+            self.queue_draw()
+        dx_raw = off_x - self._last_x
+        dy_raw = off_y - self._last_y
+        self._last_x = off_x
+        self._last_y = off_y
+
+        if self._in_scroll_rail:
+            self._scroll_acc += dy_raw
+            steps = int(self._scroll_acc / 16.0)
+            if steps != 0:
+                self._scroll_acc -= steps * 16.0
+                # Negative dy = scroll up (positive wheel)
+                self._hid.mouse(self._buttons, 0, 0, max(-10, min(10, -steps)))
+            return
+
+        sens = self._get_sens()
+        self._rem_x += dx_raw * sens
+        self._rem_y += dy_raw * sens
+        ix = int(self._rem_x)
+        iy = int(self._rem_y)
+        if ix != 0 or iy != 0:
+            self._rem_x -= ix
+            self._rem_y -= iy
+            self._hid.mouse(self._buttons, ix, iy, 0)
+
+    def _on_drag_end(self, _g, _ox, _oy):
+        self._active_pos = None
+        self.queue_draw()
+
+    def _on_tap(self, g, n_press, x, _y):
+        # Short tap without drag triggers left click (ignore scroll rail)
+        w = max(1.0, float(self.get_width()))
+        rail_w = max(44.0, w * 0.12)
+        if x >= (w - rail_w):
+            return
+        if abs(self._last_x) < 4.0 and abs(self._last_y) < 4.0 and n_press == 1:
+            btn = 0x02 if g.get_current_button() == 3 else 0x01
+            self._hid.mouse(btn, 0, 0, 0)
+            GLib.timeout_add(30, lambda: (self._hid.mouse(0, 0, 0, 0), False)[1])
+
+    def _on_wheel(self, _ctrl, _dx, dy):
+        step = -1 if dy > 0 else (1 if dy < 0 else 0)
+        if step:
+            self._hid.mouse(self._buttons, 0, 0, step)
+        return True
+
+
+class UsbHidWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="USB-C 免驱触控板与宏面板")
+        self.set_default_size(660, 820)
+        self._hid = HidWriter()
+        self._syncing = False
+        self._busy = False
+        self._passthrough = False
+
+        self._toast_overlay = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+
+        hb = Adw.HeaderBar()
+        ref_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        ref_btn.set_tooltip_text("刷新 USB-C HID 状态")
+        ref_btn.connect("clicked", lambda *_: self.refresh_async())
+        hb.pack_start(ref_btn)
+        self._spinner = Gtk.Spinner()
+        hb.pack_end(self._spinner)
+        tv.add_top_bar(hb)
+
+        # Global key capture when passthrough is active
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        page = Adw.PreferencesPage()
+
+        # --- Group 1: USB-C HID Toggle ---
+        g_ctrl = Adw.PreferencesGroup(
+            title="USB-C 反向键鼠外设 (Boot HID · 零驱动)",
+            description="一线直连电脑/服务器/树莓派/BIOS，对端免装任何驱动即插即用",
+        )
+        self._switch_row = Adw.SwitchRow(
+            title="开启 USB-C 免驱键盘 + 鼠标模式",
+            subtitle="读取状态中…",
+        )
+        self._switch_row.connect("notify::active", self._on_switch_toggled)
+        g_ctrl.add(self._switch_row)
+
+        sens_row = Adw.ActionRow(title="触控板指针灵敏度", subtitle="拖动调节光标移动速度 (0.5× ~ 3.0×)")
+        self._sens_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.5, 3.0, 0.1)
+        self._sens_scale.set_value(1.5)
+        self._sens_scale.set_size_request(180, -1)
+        self._sens_scale.set_draw_value(True)
+        self._sens_scale.set_valign(Gtk.Align.CENTER)
+        sens_row.add_suffix(self._sens_scale)
+        g_ctrl.add(sens_row)
+        page.add(g_ctrl)
+
+        # --- Group 2: Precision Touchpad ---
+        g_pad = Adw.PreferencesGroup(title="高精度触控板与鼠标按键")
+        pad_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pad_box.set_margin_top(6)
+        pad_box.set_margin_bottom(6)
+
+        self._pad = TouchpadArea(self._hid, lambda: float(self._sens_scale.get_value()))
+        pad_frame = Gtk.Frame()
+        pad_frame.set_child(self._pad)
+        pad_box.append(pad_frame)
+
+        btn_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_bar.set_homogeneous(True)
+        for label, mask in (("左键", 0x01), ("中键", 0x04), ("右键", 0x02)):
+            b = Gtk.Button(label=label)
+            b.set_size_request(-1, 44)
+            gc = Gtk.GestureClick()
+            gc.connect("pressed", lambda _g, _n, _x, _y, m=mask: self._pad.set_button_state(m, True))
+            gc.connect("released", lambda _g, _n, _x, _y, m=mask: self._pad.set_button_state(m, False))
+            b.add_controller(gc)
+            btn_bar.append(b)
+        pad_box.append(btn_bar)
+
+        pad_row = Gtk.ListBoxRow()
+        pad_row.set_activatable(False)
+        pad_row.set_selectable(False)
+        pad_row.set_child(pad_box)
+        g_pad.add(pad_row)
+        page.add(g_pad)
+
+        # --- Group 3: Keyboard Passthrough & Text Injector ---
+        g_kbd = Adw.PreferencesGroup(
+            title="键盘直通与文本一键键入",
+            description="可直接将密码/命令以真实 USB 键盘扫描码输入到对端（BIOS/TTY 通用）",
+        )
+        self._pass_row = Adw.SwitchRow(
+            title="物理键盘直通模式",
+            subtitle="开启后在本窗口按下的实体键盘/蓝牙键盘按键实时透传至对端",
+        )
+        self._pass_row.connect("notify::active", self._on_passthrough_toggled)
+        g_kbd.add(self._pass_row)
+
+        self._text_entry = Adw.EntryRow(title="输入 ASCII 文本或命令（支持回车）")
+        send_btn = Gtk.Button(label="键入")
+        send_btn.add_css_class("suggested-action")
+        send_btn.set_valign(Gtk.Align.CENTER)
+        send_btn.connect("clicked", lambda *_: self._send_text(False))
+        send_ent_btn = Gtk.Button(label="键入+回车")
+        send_ent_btn.set_valign(Gtk.Align.CENTER)
+        send_ent_btn.connect("clicked", lambda *_: self._send_text(True))
+        self._text_entry.add_suffix(send_btn)
+        self._text_entry.add_suffix(send_ent_btn)
+        g_kbd.add(self._text_entry)
+        page.add(g_kbd)
+
+        # --- Group 4: BIOS / Ops / StreamDeck Macro Pad ---
+        g_macro = Adw.PreferencesGroup(
+            title="BIOS 救砖与快捷宏面板 (StreamDeck)",
+            description="一键向对端发送组合键与功能键",
+        )
+        macros = [
+            ("F2 BIOS", 0, KEY_CODES["f2"]),
+            ("Del BIOS", 0, KEY_CODES["del"]),
+            ("F12 启动项", 0, KEY_CODES["f12"]),
+            ("Esc", 0, KEY_CODES["esc"]),
+            ("Enter", 0, KEY_CODES["enter"]),
+            ("Ctrl+Alt+Del", MOD_LCTRL | MOD_LALT, KEY_CODES["del"]),
+            ("Alt+F4", MOD_LALT, KEY_CODES["f4"]),
+            ("Alt+Tab", MOD_LALT, KEY_CODES["tab"]),
+            ("Win+L 锁屏", MOD_LGUI, KEY_CODES["l"]),
+            ("Win+D 桌面", MOD_LGUI, KEY_CODES["d"]),
+            ("Ctrl+C", MOD_LCTRL, KEY_CODES["c"]),
+            ("Ctrl+V", MOD_LCTRL, KEY_CODES["v"]),
+            ("Ctrl+Z", MOD_LCTRL, KEY_CODES["z"]),
+            ("↑", 0, KEY_CODES["up"]),
+            ("↓", 0, KEY_CODES["down"]),
+            ("←", 0, KEY_CODES["left"]),
+            ("→", 0, KEY_CODES["right"]),
+            ("退格", 0, KEY_CODES["backspace"]),
+            ("Tab", 0, KEY_CODES["tab"]),
+            ("截屏 PrtSc", 0, KEY_CODES["prtsc"]),
+        ]
+        grid = Gtk.FlowBox()
+        grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        grid.set_max_children_per_line(5)
+        grid.set_min_children_per_line(4)
+        grid.set_row_spacing(8)
+        grid.set_column_spacing(8)
+        grid.set_margin_top(8)
+        grid.set_margin_bottom(8)
+        for label, mod, code in macros:
+            b = Gtk.Button(label=label)
+            b.set_size_request(105, 42)
+            b.connect("clicked", lambda _b, m=mod, c=code, lb=label: self._tap_macro(m, c, lb))
+            grid.append(b)
+        m_row = Gtk.ListBoxRow()
+        m_row.set_activatable(False)
+        m_row.set_selectable(False)
+        m_row.set_child(grid)
+        g_macro.add(m_row)
+        page.add(g_macro)
+
+        scr = Gtk.ScrolledWindow()
+        scr.set_child(page)
+        tv.set_content(scr)
+        self._toast_overlay.set_child(tv)
+        self.set_content(self._toast_overlay)
+
+        self.refresh_async()
+        self._timer_id = GLib.timeout_add_seconds(4, self._on_tick)
+        self.connect("close-request", self._on_close)
+
+    def _on_close(self, *_):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+        self._hid.close()
+        return False
+
+    def _toast(self, msg: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self._spinner.start() if busy else self._spinner.stop()
+        self._switch_row.set_sensitive(not busy)
+
+    def _on_tick(self):
+        if not self._busy:
+            self.refresh_async()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh_async(self):
+        def worker():
+            ok, out, _ = run_helper(["status", "--json"], timeout=5)
+            st = {}
+            if ok and out:
+                try:
+                    st = json.loads(out)
+                except ValueError:
+                    pass
+            GLib.idle_add(self._apply_state, st)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_state(self, st: dict):
+        self._syncing = True
+        try:
+            active = bool(st.get("active")) and st.get("mode") == "hid"
+            if self._switch_row.get_active() != active:
+                self._switch_row.set_active(active)
+            if active:
+                sp = st.get("usb_speed") or "等待接入主机"
+                ust = st.get("usb_state") or "not attached"
+                self._switch_row.set_subtitle(
+                    f"运行中 · USB 状态 {ust} ({sp}) · 设备 {st.get('hid_kbd') or '--'} / {st.get('hid_mouse') or '--'}"
+                )
+            else:
+                self._switch_row.set_subtitle("已关闭 · 开启后自动切离其他 USB 模式并向主机暴露标准键鼠")
+        finally:
+            self._syncing = False
+        return False
+
+    def _on_switch_toggled(self, row, _):
+        if self._syncing or self._busy:
+            return
+        cmd = "hid" if row.get_active() else "off"
+        self._set_busy(True)
+        self._hid.close()
+
+        def worker():
+            ok, _o, err = run_helper([cmd], timeout=15)
+            GLib.idle_add(self._on_action_done, ok, err, "USB-C 免驱键鼠已启用，可直接操控对端" if cmd == "hid" else "已关闭 USB-C HID 模式")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_action_done(self, ok: bool, err: str, ok_msg: str):
+        self._set_busy(False)
+        self._toast(ok_msg if ok else f"操作失败：{err or '请确认已运行 Wave 14 系统脚本'}")
+        self.refresh_async()
+        return False
+
+    def _on_passthrough_toggled(self, row, _):
+        self._passthrough = row.get_active()
+        self._toast("键盘直通已开启（按键将直接发往对端）" if self._passthrough else "已关闭键盘直通")
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, state):
+        if not self._passthrough:
+            return False
+        if isinstance(self.get_focus(), (Gtk.Entry, Gtk.Text)):
+            return False
+        mod = 0
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            mod |= MOD_LCTRL
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            mod |= MOD_LSHIFT
+        if state & Gdk.ModifierType.ALT_MASK:
+            mod |= MOD_LALT
+        if state & Gdk.ModifierType.SUPER_MASK:
+            mod |= MOD_LGUI
+
+        code = GDK_SPECIAL.get(keyval, 0)
+        if not code:
+            uni = Gdk.keyval_to_unicode(keyval)
+            if uni:
+                ch = chr(uni)
+                if "A" <= ch <= "Z":
+                    mod |= MOD_LSHIFT
+                    code = KEY_CODES.get(ch.lower(), 0)
+                elif ch in SHIFT_MAP:
+                    mod |= MOD_LSHIFT
+                    code = KEY_CODES.get(SHIFT_MAP[ch], 0)
+                else:
+                    code = KEY_CODES.get(ch, 0)
+        if code:
+            threading.Thread(target=self._hid.key_tap, args=(mod, code, 18), daemon=True).start()
+            return True
+        return False
+
+    def _tap_macro(self, mod: int, code: int, label: str):
+        def worker():
+            ok = self._hid.key_tap(mod, code, hold_ms=30)
+            GLib.idle_add(self._toast, f"已发送：{label}" if ok else "未连接或 USB-C HID 未开启")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _send_text(self, with_enter: bool):
+        txt = self._text_entry.get_text()
+        if not txt and not with_enter:
+            return
+        payload = txt + ("\n" if with_enter else "")
+
+        def worker():
+            n = self._hid.type_ascii(payload)
+            GLib.idle_add(self._toast, f"已键入 {n} 个按键" if n > 0 else "发送失败：请先开启 USB-C HID 并接入主机")
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class UsbHidApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.tb710fu.UsbHidPad", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_activate(self):
+        win = self.props.active_window or UsbHidWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(UsbHidApp().run(sys.argv))

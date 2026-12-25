@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""TB710FU Wave 11: Hardware AES-256-XTS LUKS2 Private Vault Manager.
+
+Uses Wave 1's compiled dm-crypt.ko + SM8650 ARMv8 AES / Qualcomm QCE hardware crypto.
+Passphrases are ALWAYS read via stdin (never passed on CLI args).
+Zero background memory/CPU overhead when locked.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pwd
+
+def _resolve_target_user():
+    u = os.environ.get("TB_TARGET_USER") or os.environ.get("SUDO_USER") or ""
+    if u and u != "root":
+        try:
+            pw = pwd.getpwnam(u)
+            return pw.pw_name, Path(pw.pw_dir)
+        except KeyError:
+            pass
+    for pw in pwd.getpwall():
+        if 1000 <= pw.pw_uid < 60000 and Path(pw.pw_dir).is_dir():
+            return pw.pw_name, Path(pw.pw_dir)
+    return "root", Path("/root")
+
+TARGET_USER, TARGET_HOME = _resolve_target_user()
+VAULT_IMG = TARGET_HOME / ".local/share/tb710fu-vault.img"
+MOUNT_DIR = TARGET_HOME / "私密保险箱"
+MAPPER_NAME = "tb710fu_vault"
+MAPPER_DEV = Path(f"/dev/mapper/{MAPPER_NAME}")
+
+
+def run(cmd, input_text=None, timeout=60):
+    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout)
+
+
+def require_root():
+    if os.geteuid() != 0:
+        sys.exit("ERROR: 需要 sudo 权限")
+
+
+def is_mounted() -> bool:
+    p = run(["mountpoint", "-q", str(MOUNT_DIR)], timeout=5)
+    return p.returncode == 0
+
+
+def get_status() -> dict:
+    exists = VAULT_IMG.is_file()
+    mounted = is_mounted()
+    mapped = MAPPER_DEV.exists()
+    size_mb = round(VAULT_IMG.stat().st_size / (1024 * 1024), 1) if exists else 0.0
+    used_mb = 0.0
+    if mounted:
+        try:
+            du = shutil.disk_usage(MOUNT_DIR)
+            used_mb = round(du.used / (1024 * 1024), 1)
+        except OSError:
+            pass
+    return {
+        "installed": bool(shutil.which("cryptsetup")),
+        "exists": exists,
+        "unlocked": mounted and mapped,
+        "mapped": mapped,
+        "vault_img": str(VAULT_IMG),
+        "mount_dir": str(MOUNT_DIR),
+        "size_mb": size_mb,
+        "used_mb": used_mb,
+    }
+
+
+def read_passphrase() -> str:
+    pw = sys.stdin.read().rstrip("\r\n")
+    if len(pw) < 6:
+        sys.exit("ERROR: 保险箱密码至少需要 6 位")
+    return pw
+
+
+def uid_gid():
+    import pwd
+    ent = pwd.getpwnam(TARGET_USER)
+    return ent.pw_uid, ent.pw_gid
+
+
+def ensure_dm_crypt():
+    p = run(["modprobe", "dm-crypt"], timeout=10)
+    if p.returncode != 0:
+        sys.exit(f"ERROR: 加载 dm-crypt 内核模块失败: {p.stderr.strip()}")
+
+
+def cmd_init(size_gb: int):
+    require_root()
+    if not shutil.which("cryptsetup"):
+        sys.exit("ERROR: 未安装 cryptsetup，请先执行 apply_wave11_system.sh")
+    if VAULT_IMG.exists():
+        sys.exit(f"ERROR: 保险箱镜像已存在 ({VAULT_IMG})，请直接解锁")
+    if not (1 <= size_gb <= 64):
+        sys.exit("ERROR: 保险箱容量须在 1~64 GB 之间")
+
+    pw = read_passphrase()
+    ensure_dm_crypt()
+    uid, gid = uid_gid()
+
+    VAULT_IMG.parent.mkdir(parents=True, exist_ok=True)
+    # Sparse image: only consumes actual written disk blocks on UFS 4.0!
+    p = run(["truncate", "-s", f"{size_gb}G", str(VAULT_IMG)], timeout=15)
+    if p.returncode != 0:
+        sys.exit(f"ERROR: 创建稀疏镜像失败: {p.stderr.strip()}")
+    os.chown(VAULT_IMG, uid, gid)
+    os.chmod(VAULT_IMG, 0o600)
+
+    p = run(
+        [
+            "cryptsetup", "luksFormat", "--type", "luks2",
+            "--cipher", "aes-xts-plain64", "--key-size", "256",
+            "--hash", "sha256", "--pbkdf", "argon2id",
+            "--batch-mode", "--key-file=-", str(VAULT_IMG),
+        ],
+        input_text=pw, timeout=60,
+    )
+    if p.returncode != 0:
+        VAULT_IMG.unlink(missing_ok=True)
+        sys.exit(f"ERROR: LUKS2 格式化失败: {(p.stderr or p.stdout).strip()}")
+
+    p = run(["cryptsetup", "open", "--key-file=-", str(VAULT_IMG), MAPPER_NAME], input_text=pw, timeout=30)
+    if p.returncode != 0:
+        sys.exit(f"ERROR: 打开 LUKS2 映射失败: {(p.stderr or p.stdout).strip()}")
+
+    p = run(["mkfs.ext4", "-q", "-L", "TB710FU_VAULT", str(MAPPER_DEV)], timeout=45)
+    if p.returncode != 0:
+        run(["cryptsetup", "close", MAPPER_NAME], timeout=15)
+        sys.exit(f"ERROR: 创建文件系统失败: {(p.stderr or p.stdout).strip()}")
+
+    MOUNT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(MOUNT_DIR, uid, gid)
+    os.chmod(MOUNT_DIR, 0o700)
+    p = run(["mount", str(MAPPER_DEV), str(MOUNT_DIR)], timeout=15)
+    if p.returncode != 0:
+        run(["cryptsetup", "close", MAPPER_NAME], timeout=15)
+        sys.exit(f"ERROR: 挂载失败: {p.stderr.strip()}")
+    os.chown(MOUNT_DIR, uid, gid)
+    os.chmod(MOUNT_DIR, 0o700)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def cmd_unlock():
+    require_root()
+    if not VAULT_IMG.is_file():
+        sys.exit("ERROR: 尚未创建保险箱，请先初始化")
+    if is_mounted():
+        print(json.dumps(get_status(), ensure_ascii=False))
+        return
+    pw = read_passphrase()
+    ensure_dm_crypt()
+    uid, gid = uid_gid()
+
+    if not MAPPER_DEV.exists():
+        p = run(["cryptsetup", "open", "--key-file=-", str(VAULT_IMG), MAPPER_NAME], input_text=pw, timeout=30)
+        if p.returncode != 0:
+            sys.exit("ERROR: 密码错误或保险箱镜像损坏")
+
+    MOUNT_DIR.mkdir(parents=True, exist_ok=True)
+    p = run(["mount", str(MAPPER_DEV), str(MOUNT_DIR)], timeout=15)
+    if p.returncode != 0:
+        run(["cryptsetup", "close", MAPPER_NAME], timeout=15)
+        sys.exit(f"ERROR: 挂载保险箱失败: {p.stderr.strip()}")
+    os.chown(MOUNT_DIR, uid, gid)
+    os.chmod(MOUNT_DIR, 0o700)
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def cmd_lock():
+    require_root()
+    if is_mounted():
+        run(["sync"], timeout=15)
+        p = run(["umount", str(MOUNT_DIR)], timeout=15)
+        if p.returncode != 0:
+            sys.exit(f"ERROR: 仍有文件占用 {MOUNT_DIR}，请先关闭保险箱内打开的文件/窗口")
+    if MAPPER_DEV.exists():
+        p = run(["cryptsetup", "close", MAPPER_NAME], timeout=15)
+        if p.returncode != 0:
+            sys.exit(f"ERROR: 关闭加密映射失败: {p.stderr.strip()}")
+    print(json.dumps(get_status(), ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TB710FU Hardware AES-256-XTS LUKS2 Vault")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("status")
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--size-gb", type=int, default=4)
+    sub.add_parser("unlock")
+    sub.add_parser("lock")
+    args = ap.parse_args()
+
+    cmd = args.cmd or "status"
+    if cmd == "status":
+        print(json.dumps(get_status(), ensure_ascii=False))
+    elif cmd == "init":
+        cmd_init(args.size_gb)
+    elif cmd == "unlock":
+        cmd_unlock()
+    elif cmd == "lock":
+        cmd_lock()
+
+
+if __name__ == "__main__":
+    main()

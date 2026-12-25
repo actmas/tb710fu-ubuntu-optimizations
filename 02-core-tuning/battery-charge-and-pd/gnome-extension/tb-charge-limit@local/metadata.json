@@ -1,0 +1,7 @@
+{
+  "uuid": "tb-charge-limit@local",
+  "name": "TB710FU Battery Charge Protection",
+  "description": "Quick Settings toggle for TB710FU hardware battery charge limit (80% desk protection / 100% full / cool slow charge) via qcom_battmgr PMIC Glink",
+  "shell-version": ["50"],
+  "version": 1
+}

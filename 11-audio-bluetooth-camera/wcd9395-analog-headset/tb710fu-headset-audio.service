@@ -1,0 +1,15 @@
+[Unit]
+Description=TB710FU WCD9395 USB-C Analog Hi-Fi Headphone & Headset Mic Router
+ConditionPathExists=/sys/firmware/devicetree/base/sound/wcd-playback-dai-link
+After=pipewire-pulse.service wireplumber.service tb-audio-effects.service
+Wants=pipewire-pulse.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B %h/.local/bin/tb710fu-headset-audio.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
